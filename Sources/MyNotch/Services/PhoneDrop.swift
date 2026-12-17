@@ -185,6 +185,27 @@ final class PhoneDrop {
 
     fileprivate func seen() { DispatchQueue.main.async { self.lastSeen = Date() } }
 
+    /// App icon as PNG on a black square (home-screen icons can't be transparent), cached per size.
+    @ObservationIgnored private var iconCache: [Int: Data] = [:]
+    fileprivate func iconPNG(_ px: Int) -> Data? {
+        DispatchQueue.main.sync {
+            if let d = iconCache[px] { return d }
+            guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: px, pixelsHigh: px, bitsPerSample: 8,
+                                             samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                             bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            NSColor.black.setFill()
+            NSRect(x: 0, y: 0, width: px, height: px).fill()
+            let inset = CGFloat(px) * 0.06
+            NSApp.applicationIconImage.draw(in: NSRect(x: inset, y: inset, width: CGFloat(px) - 2 * inset, height: CGFloat(px) - 2 * inset))
+            NSGraphicsContext.restoreGraphicsState()
+            let d = rep.representation(using: .png, properties: [:])
+            iconCache[px] = d
+            return d
+        }
+    }
+
     fileprivate func macClipboard() -> String {
         DispatchQueue.main.sync { NSPasteboard.general.string(forType: .string) ?? "" }
     }
@@ -290,9 +311,16 @@ private final class Client {
         if method == "GET" {
             switch action {
             case "": return respond(200, PhonePage.html, type: "text/html; charset=utf-8")
+            case "icon-180.png", "icon-192.png", "icon-512.png":
+                let px = Int(action.dropFirst(5).prefix(3)) ?? 192
+                guard let d = owner.iconPNG(px) else { return respond(404, "Not found") }
+                return respondData(d, type: "image/png")
             case "manifest.json":
-                let m = ["name": "Send to Mac", "short_name": "MyNotch", "start_url": "/d/\(owner.token)",
-                         "display": "standalone", "background_color": "#000000", "theme_color": "#000000"]
+                let base = "/d/\(owner.token)"
+                let m: [String: Any] = ["name": "MyNotch", "short_name": "MyNotch", "start_url": base, "scope": base + "/",
+                         "display": "standalone", "background_color": "#000000", "theme_color": "#000000",
+                         "icons": [["src": base + "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"],
+                                   ["src": base + "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"]]]
                 let d = (try? JSONSerialization.data(withJSONObject: m)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
                 return respond(200, d, type: "application/manifest+json")
             case "inbox":
@@ -397,6 +425,12 @@ private final class Client {
         })
     }
 
+    private func respondData(_ b: Data, type: String) {
+        guard !done else { return }
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\nContent-Length: \(b.count)\r\nCache-Control: max-age=86400\r\nConnection: close\r\n\r\n"
+        c.send(content: Data(head.utf8) + b, completion: .contentProcessed { [weak self] _ in self?.close() })
+    }
+
     private func respond(_ code: Int, _ body: String, type: String = "text/plain; charset=utf-8") {
         guard !done else { return }
         if code >= 400, sinkURL != nil { try? sink?.close(); sink = nil; try? FileManager.default.removeItem(at: sinkURL!); sinkURL = nil }
@@ -424,7 +458,8 @@ private enum PhonePage {
     <!doctype html><html><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="apple-mobile-web-app-capable" content="yes"><meta name="theme-color" content="#000">
-    <title>MyNotch</title><script>document.write('<link rel="manifest" href="'+location.pathname.replace(/\\/$/,'')+'/manifest.json">')</script>
+    <title>MyNotch</title><meta name="apple-mobile-web-app-title" content="MyNotch"><meta name="apple-mobile-web-app-status-bar-style" content="black">
+    <script>{const b=location.pathname.replace(/\\/$/,'');document.write('<link rel="manifest" href="'+b+'/manifest.json"><link rel="apple-touch-icon" href="'+b+'/icon-180.png"><link rel="icon" type="image/png" href="'+b+'/icon-192.png">')}</script>
     <style>
     :root{color-scheme:dark}*{box-sizing:border-box}
     body{margin:0;font:17px -apple-system,system-ui;background:#000;color:#f5f5f7;padding:max(24px,env(safe-area-inset-top)) 20px 40px}
@@ -438,7 +473,9 @@ private enum PhonePage {
     .row span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .ok{color:#30d158}.err{color:#ff453a}.mute{color:#8e8e93}
     </style></head><body>
-    <h1>MyNotch</h1><p class="sub">Phone ⇄ Mac over your Wi-Fi.</p>
+    <div style="display:flex;align-items:center;gap:14px;margin:4px 0 22px"><img id="logo" width="56" height="56" style="border-radius:13px" alt="">
+    <div><h1 style="margin:0">MyNotch</h1><p class="sub" style="margin:2px 0 0">Phone ⇄ Mac over your Wi-Fi</p></div></div>
+    <script>document.getElementById('logo').src=location.pathname.replace(/\\/$/,'')+'/icon-180.png'</script>
     <div id="tip" class="card mute" style="font-size:14px;display:none">Tip: add this page to your Home Screen (Share → Add to Home Screen, or ⋮ → Add to Home screen). Next time just tap it — no scanning.
     <a href="#" id="tipx" style="color:#0a84ff;margin-left:6px">Got it</a></div>
     <div id="off" class="card err" style="display:none;font-size:14px">Can't reach your Mac. Is it awake, on the same Wi-Fi, with From phone turned on?</div>
