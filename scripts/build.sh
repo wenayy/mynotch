@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 APP="$ROOT/build/MyNotch.app"
-VERSION="1.0.11"
+VERSION="1.0.12"
 BUILD_NUM=$(date +%Y%m%d%H%M)
 # The macOS 27.2+ SDK makes SwiftUI's @State a macro whose plugin only ships with full Xcode;
 # with Command Line Tools alone, build against the newest older SDK that's installed.
@@ -50,6 +50,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>MyNotch receives photos, files and text you send from your iPhone on the same Wi-Fi.</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticTermination</key><false/>
   <key>NSSupportsSuddenTermination</key><false/>
