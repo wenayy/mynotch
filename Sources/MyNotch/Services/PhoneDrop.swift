@@ -1,0 +1,382 @@
+import AppKit
+import CoreImage.CIFilterBuiltins
+import Network
+import SystemConfiguration
+
+/// Drop from iPhone: a tiny HTTP server on the local network. The phone scans a QR code, opens
+/// an upload page in Safari (nothing to install) and sends photos, files or text. Files land on
+/// the Shelf, text goes straight to the clipboard. Every request must carry the secret token in
+/// its path; the server only runs while the user has it switched on.
+@Observable
+final class PhoneDrop {
+    static let shared = PhoneDrop()
+
+    private(set) var running = false
+    private(set) var error: String?
+    private(set) var port: UInt16 = 0
+    private(set) var receiving = 0             // uploads in flight, for the UI
+
+    static let maxFileBytes = 2_000_000_000    // 2 GB per file
+    static let maxTextBytes = 1_000_000
+    private static let maxHeaderBytes = 16 * 1024
+    private static let idleTimeout: TimeInterval = 60
+
+    @ObservationIgnored private var listener: NWListener?
+    @ObservationIgnored private let queue = DispatchQueue(label: "mynotch.phonedrop")
+    @ObservationIgnored private var connections: [ObjectIdentifier: Client] = [:]   // touched on `queue` only
+    @ObservationIgnored let token: String
+
+    private init() {
+        let d = UserDefaults.standard
+        if let t = d.string(forKey: "phoneDropToken"), t.count >= 20 { token = t } else {
+            var bytes = [UInt8](repeating: 0, count: 18)
+            _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+            token = Data(bytes).base64EncodedString().replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+            d.set(token, forKey: "phoneDropToken")
+        }
+        if d.bool(forKey: "phoneDropEnabled") { start() }
+    }
+
+    // MARK: Lifecycle
+
+    func start() {
+        guard listener == nil else { return }
+        UserDefaults.standard.set(true, forKey: "phoneDropEnabled")
+        error = nil
+        for candidate: UInt16 in [51515, 51516, 51517, 0] {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            guard let l = try? NWListener(using: params, on: candidate == 0 ? .any : NWEndpoint.Port(rawValue: candidate)!) else { continue }
+            l.newConnectionHandler = { [weak self] c in self?.accept(c) }
+            l.stateUpdateHandler = { [weak self, weak l] state in
+                DispatchQueue.main.async {
+                    guard let self, let l, self.listener === l else { return }
+                    switch state {
+                    case .ready:
+                        self.port = l.port?.rawValue ?? 0
+                        self.running = true
+                    case .failed(let e):
+                        self.error = "Couldn't start: \(e.localizedDescription)"
+                        self.stop(keepEnabled: true)
+                    default: break
+                    }
+                }
+            }
+            listener = l
+            l.start(queue: queue)
+            return
+        }
+        error = "No free port"
+    }
+
+    func stop(keepEnabled: Bool = false) {
+        if !keepEnabled { UserDefaults.standard.set(false, forKey: "phoneDropEnabled") }
+        listener?.cancel()
+        listener = nil
+        running = false
+        queue.async { [weak self] in
+            self?.connections.values.forEach { $0.close() }
+            self?.connections.removeAll()
+        }
+    }
+
+    // MARK: Address + QR
+
+    var url: URL? {
+        // Raw IP first: Android browsers often can't resolve Bonjour `.local` names; iPhones handle both.
+        guard running, port > 0, let host = Self.lanIPv4() ?? Self.localHostName() else { return nil }
+        return URL(string: "http://\(host):\(port)/d/\(token)")
+    }
+
+    /// Bonjour name form — survives the Mac's IP changing, for phones that support `.local`.
+    var bonjourURL: URL? {
+        guard running, port > 0, let h = Self.localHostName() else { return nil }
+        return URL(string: "http://\(h):\(port)/d/\(token)")
+    }
+
+    static func localHostName() -> String? {
+        guard let name = SCDynamicStoreCopyLocalHostName(nil) as String?, !name.isEmpty else { return nil }
+        return name + ".local"
+    }
+
+    static func lanIPv4() -> String? {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else { return nil }
+        defer { freeifaddrs(head) }
+        var fallback: String?
+        for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let ifa = p.pointee
+            guard let addr = ifa.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET),
+                  ifa.ifa_flags & UInt32(IFF_UP) != 0, ifa.ifa_flags & UInt32(IFF_LOOPBACK) == 0 else { continue }
+            var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let ip = String(cString: buf)
+            if ip.hasPrefix("169.254.") { continue }
+            if String(cString: ifa.ifa_name) == "en0" { return ip }
+            fallback = fallback ?? ip
+        }
+        return fallback
+    }
+
+    static func qrImage(for string: String, size: CGFloat) -> NSImage? {
+        let f = CIFilter.qrCodeGenerator()
+        f.message = Data(string.utf8)
+        f.correctionLevel = "M"
+        guard let out = f.outputImage else { return nil }
+        let scale = max(1, floor(size / out.extent.width))
+        let scaled = out.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let rep = NSCIImageRep(ciImage: scaled)
+        let img = NSImage(size: rep.size)
+        img.addRepresentation(rep)
+        return img
+    }
+
+    // MARK: Connections (all on `queue`)
+
+    private func accept(_ c: NWConnection) {
+        let client = Client(connection: c, owner: self)
+        connections[ObjectIdentifier(client)] = client
+        client.start(on: queue)
+    }
+
+    fileprivate func finished(_ client: Client) {
+        connections[ObjectIdentifier(client)] = nil
+    }
+
+    fileprivate func uploadBegan() { DispatchQueue.main.async { self.receiving += 1 } }
+    fileprivate func uploadEnded() { DispatchQueue.main.async { self.receiving = max(0, self.receiving - 1) } }
+
+    fileprivate func deliver(file: URL) {
+        DispatchQueue.main.async { ShelfStore.shared.add(urls: [file], fromPhone: true) }
+    }
+
+    fileprivate func deliver(text: String) {
+        DispatchQueue.main.async {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            PeekCenter.shared.post(Peek(symbol: "iphone.and.arrow.forward", tint: .accentColor, title: "Text from your phone — ready to paste",
+                                        subtitle: String(text.prefix(80)), tool: .clipboard, duration: 3, short: "Text copied"))
+        }
+    }
+
+    fileprivate func isValid(token t: Substring) -> Bool {
+        // Constant-time compare so the token can't be guessed byte by byte.
+        let a = Array(t.utf8), b = Array(token.utf8)
+        guard a.count == b.count else { return false }
+        return zip(a, b).reduce(0) { $0 | ($1.0 ^ $1.1) } == 0
+    }
+
+    /// Strips paths and characters Finder dislikes; never returns an empty or hidden name.
+    static func sanitize(_ raw: String) -> String {
+        var name = (raw.removingPercentEncoding ?? raw).components(separatedBy: CharacterSet(charactersIn: "/\\:\0\r\n")).last ?? ""
+        name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        while name.hasPrefix(".") { name.removeFirst() }
+        if name.count > 120 {
+            let ext = (name as NSString).pathExtension
+            name = String(name.prefix(110)) + (ext.isEmpty ? "" : "." + ext.prefix(8))
+        }
+        return name.isEmpty ? "From iPhone" : name
+    }
+}
+
+/// One HTTP/1.1 request per connection (`Connection: close`) — enough for a browser upload page.
+private final class Client {
+    private let c: NWConnection
+    private weak var owner: PhoneDrop?
+    private var header = Data()
+    private var remaining = 0
+    private var sink: FileHandle?
+    private var sinkURL: URL?
+    private var textBody: Data?
+    private var timer: DispatchSourceTimer?
+    private var done = false
+    private var counted = false
+
+    init(connection: NWConnection, owner: PhoneDrop) { c = connection; self.owner = owner }
+
+    func start(on q: DispatchQueue) {
+        c.stateUpdateHandler = { [weak self] s in
+            if case .failed = s { self?.close() } else if case .cancelled = s { self?.close() }
+        }
+        c.start(queue: q)
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.setEventHandler { [weak self] in self?.close() }
+        timer = t
+        touch()
+        t.resume()
+        readHeader()
+    }
+
+    private func touch() { timer?.schedule(deadline: .now() + 60) }
+
+    private func readHeader() {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, eof, err in
+            guard let self, !self.done else { return }
+            if let data { self.header.append(data); self.touch() }
+            if let r = self.header.range(of: Data("\r\n\r\n".utf8)) {
+                let rest = self.header.subdata(in: r.upperBound..<self.header.count)
+                self.header = self.header.subdata(in: 0..<r.lowerBound)
+                self.route(leftover: rest)
+            } else if self.header.count > 16 * 1024 {
+                self.respond(431, "Header too large")
+            } else if eof || err != nil {
+                self.close()
+            } else {
+                self.readHeader()
+            }
+        }
+    }
+
+    private func route(leftover: Data) {
+        guard let owner, let head = String(data: header, encoding: .utf8) else { return respond(400, "Bad request") }
+        let lines = head.components(separatedBy: "\r\n")
+        let parts = lines[0].split(separator: " ")
+        guard parts.count >= 2 else { return respond(400, "Bad request") }
+        let method = parts[0], target = parts[1]
+        var headers: [String: String] = [:]
+        for l in lines.dropFirst() {
+            guard let i = l.firstIndex(of: ":") else { continue }
+            headers[l[..<i].lowercased()] = l[l.index(after: i)...].trimmingCharacters(in: .whitespaces)
+        }
+        let pathAndQuery = target.split(separator: "?", maxSplits: 1)
+        let path = pathAndQuery[0].split(separator: "/")
+        let query = pathAndQuery.count > 1 ? String(pathAndQuery[1]) : ""
+
+        // /d/<token>[/file|/text]
+        guard path.count >= 2, path[0] == "d", owner.isValid(token: path[1]) else { return respond(404, "Not found") }
+        let action = path.count >= 3 ? path[2] : ""
+
+        if method == "GET", action.isEmpty { return respond(200, PhonePage.html, type: "text/html; charset=utf-8") }
+        guard method == "POST" else { return respond(405, "Method not allowed") }
+        if headers["transfer-encoding"] != nil { return respond(411, "Length required") }
+        guard let len = headers["content-length"].flatMap(Int.init), len >= 0 else { return respond(411, "Length required") }
+
+        switch action {
+        case "text":
+            guard len <= PhoneDrop.maxTextBytes else { return respond(413, "Text too long") }
+            textBody = Data()
+            remaining = len
+            consume(leftover)
+        case "file":
+            guard len > 0 else { return respond(400, "Empty file") }
+            guard len <= PhoneDrop.maxFileBytes else { return respond(413, "File too large (2 GB max)") }
+            var name = "From iPhone"
+            for kv in query.split(separator: "&") where kv.hasPrefix("name=") { name = String(kv.dropFirst(5)) }
+            let url = ShelfStore.shared.uniqueURL(for: PhoneDrop.sanitize(name.replacingOccurrences(of: "+", with: " ")))
+            guard FileManager.default.createFile(atPath: url.path, contents: nil),
+                  let h = try? FileHandle(forWritingTo: url) else { return respond(500, "Can't write file") }
+            sink = h; sinkURL = url; remaining = len
+            counted = true; owner.uploadBegan()
+            consume(leftover)
+        default:
+            respond(404, "Not found")
+        }
+    }
+
+    private func consume(_ data: Data) {
+        let chunk = data.prefix(remaining)
+        if !chunk.isEmpty {
+            if let sink {
+                do { try sink.write(contentsOf: chunk) } catch { return fail(507, "Disk full") }
+            } else { textBody?.append(chunk) }
+            remaining -= chunk.count
+        }
+        if remaining == 0 { return complete() }
+        c.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, eof, err in
+            guard let self, !self.done else { return }
+            if let data, !data.isEmpty { self.touch(); self.consume(data) }
+            else if eof || err != nil { self.fail(nil, nil) }   // phone went away mid-upload
+            else { self.consume(Data()) }
+        }
+    }
+
+    private func complete() {
+        if let sink, let url = sinkURL {
+            try? sink.close(); self.sink = nil
+            owner?.deliver(file: url)
+            sinkURL = nil
+        } else if let body = textBody {
+            guard let text = String(data: body, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return respond(400, "Empty text") }
+            owner?.deliver(text: text)
+        }
+        respond(200, "ok")
+    }
+
+    /// Drops a half-written file so a cancelled upload never leaves junk on the Shelf folder.
+    private func fail(_ code: Int?, _ msg: String?) {
+        try? sink?.close(); sink = nil
+        if let u = sinkURL { try? FileManager.default.removeItem(at: u); sinkURL = nil }
+        if let code, let msg { respond(code, msg) } else { close() }
+    }
+
+    private func respond(_ code: Int, _ body: String, type: String = "text/plain; charset=utf-8") {
+        guard !done else { return }
+        if code >= 400, sinkURL != nil { try? sink?.close(); sink = nil; try? FileManager.default.removeItem(at: sinkURL!); sinkURL = nil }
+        let b = Data(body.utf8)
+        let reason = [200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed", 411: "Length Required",
+                      413: "Payload Too Large", 431: "Request Header Fields Too Large", 500: "Internal Server Error", 507: "Insufficient Storage"][code] ?? "Error"
+        let head = "HTTP/1.1 \(code) \(reason)\r\nContent-Type: \(type)\r\nContent-Length: \(b.count)\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
+        c.send(content: Data(head.utf8) + b, completion: .contentProcessed { [weak self] _ in self?.close() })
+    }
+
+    func close() {
+        guard !done else { return }
+        done = true
+        timer?.cancel(); timer = nil
+        if sinkURL != nil { try? sink?.close(); sink = nil; try? FileManager.default.removeItem(at: sinkURL!); sinkURL = nil }
+        if counted { owner?.uploadEnded(); counted = false }
+        c.stateUpdateHandler = nil
+        c.cancel()
+        owner?.finished(self)
+    }
+}
+
+private enum PhonePage {
+    static let html = """
+    <!doctype html><html><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <meta name="apple-mobile-web-app-capable" content="yes"><meta name="theme-color" content="#000">
+    <title>Send to MyNotch</title>
+    <style>
+    :root{color-scheme:dark}*{box-sizing:border-box}
+    body{margin:0;font:17px -apple-system,system-ui;background:#000;color:#f5f5f7;padding:max(24px,env(safe-area-inset-top)) 20px 40px}
+    h1{font-size:28px;margin:8px 0 4px}p.sub{color:#8e8e93;margin:0 0 24px}
+    .card{background:#1c1c1e;border-radius:18px;padding:18px;margin-bottom:16px}
+    label.btn,button{display:block;width:100%;border:0;border-radius:14px;padding:16px;font:600 17px -apple-system;text-align:center;color:#fff;background:#0a84ff}
+    button.alt{background:#2c2c2e}button:disabled{opacity:.4}
+    input[type=file]{display:none}
+    textarea{width:100%;min-height:110px;border:0;border-radius:12px;background:#2c2c2e;color:#fff;font:16px -apple-system;padding:12px;margin-bottom:12px;resize:vertical}
+    .row{display:flex;justify-content:space-between;gap:10px;font-size:14px;padding:8px 0;border-top:1px solid #2c2c2e}
+    .row span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .ok{color:#30d158}.err{color:#ff453a}.mute{color:#8e8e93}
+    </style></head><body>
+    <h1>Send to Mac</h1><p class="sub">Lands in your MyNotch Shelf. Keep this page open until each item says Sent.</p>
+    <div class="card"><label class="btn" for="f">Choose photos or files</label>
+    <input id="f" type="file" multiple><div id="list"></div></div>
+    <div class="card"><textarea id="t" placeholder="Text or a link — it'll be on your Mac's clipboard"></textarea>
+    <button id="s" class="alt">Send text</button><div id="ts" class="mute" style="margin-top:8px;font-size:14px"></div></div>
+    <script>
+    const base=location.pathname.replace(/\\/$/,'');
+    const list=document.getElementById('list');
+    function row(name){const r=document.createElement('div');r.className='row';
+      const a=document.createElement('span');a.textContent=name;const b=document.createElement('span');b.className='mute';b.textContent='Waiting';
+      r.append(a,b);list.prepend(r);return b}
+    let queue=Promise.resolve();
+    document.getElementById('f').onchange=e=>{for(const f of e.target.files){const st=row(f.name);
+      queue=queue.then(()=>new Promise(done=>{const x=new XMLHttpRequest();
+        x.open('POST',base+'/file?name='+encodeURIComponent(f.name));
+        x.upload.onprogress=p=>{if(p.lengthComputable)st.textContent=Math.round(p.loaded/p.total*100)+'%'};
+        x.onload=()=>{st.textContent=x.status==200?'Sent':(x.responseText||'Failed');st.className=x.status==200?'ok':'err';done()};
+        x.onerror=()=>{st.textContent='Mac unreachable';st.className='err';done()};x.send(f)}))}
+      e.target.value=''};
+    document.getElementById('s').onclick=async()=>{const t=document.getElementById('t'),ts=document.getElementById('ts');
+      if(!t.value.trim())return;ts.textContent='Sending…';ts.className='mute';
+      try{const r=await fetch(base+'/text',{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:t.value});
+        if(r.ok){ts.textContent='On your clipboard ✓';ts.className='ok';t.value=''}else{ts.textContent=await r.text();ts.className='err'}}
+      catch(_){ts.textContent='Mac unreachable — same Wi-Fi?';ts.className='err'}};
+    </script></body></html>
+    """
+}

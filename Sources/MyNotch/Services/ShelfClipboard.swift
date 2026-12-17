@@ -27,10 +27,10 @@ final class ShelfStore {
 
     private func save() { Store.save(items, to: "shelf.json") }
 
-    func add(urls: [URL]) {
+    func add(urls: [URL], fromPhone: Bool = false) {
         var added = 0
         for var url in urls where url.isFileURL {
-            if AppSettings.shared.shelfCopyFiles {
+            if AppSettings.shared.shelfCopyFiles, !url.path.hasPrefix(folder.path + "/") {
                 let dest = uniqueURL(for: url.lastPathComponent)
                 if (try? FileManager.default.copyItem(at: url, to: dest)) != nil { url = dest }
             }
@@ -40,8 +40,8 @@ final class ShelfStore {
         }
         if added > 0 {
             save()
-            PeekCenter.shared.post(Peek(symbol: "tray.and.arrow.down.fill", tint: .accentColor,
-                                        title: added == 1 ? "Added to Shelf" : "\(added) items added to Shelf",
+            PeekCenter.shared.post(Peek(symbol: fromPhone ? "iphone.and.arrow.forward" : "tray.and.arrow.down.fill", tint: .accentColor,
+                                        title: fromPhone ? "From your phone · added to Shelf" : (added == 1 ? "Added to Shelf" : "\(added) items added to Shelf"),
                                         subtitle: urls.first?.lastPathComponent, tool: .shelf, duration: 2.2, short: added == 1 ? "Shelved" : "\(added) shelved"))
         }
     }
@@ -113,7 +113,7 @@ final class ShelfStore {
         return handled
     }
 
-    private func uniqueURL(for name: String) -> URL {
+    func uniqueURL(for name: String) -> URL {
         var url = folder.appendingPathComponent(name)
         var n = 2
         let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension

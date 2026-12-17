@@ -7,17 +7,23 @@ import UniformTypeIdentifiers
 struct ShelfView: View {
     private var shelf: ShelfStore { .shared }
     @State private var targeted = false
+    @State private var showPhone = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 SectionLabel(text: "Shelf", trailing: shelf.items.isEmpty ? nil : "\(shelf.items.count) item\(shelf.items.count == 1 ? "" : "s")")
-                if !shelf.items.isEmpty {
+                PillButton(title: showPhone ? "Done" : "From phone", symbol: "iphone") {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { showPhone.toggle() }
+                }
+                if !shelf.items.isEmpty, !showPhone {
                     PillButton(title: "AirDrop all", symbol: "airplayaudio") { shelf.airDrop(shelf.items.map(\.url)) }
                     PillButton(title: "Clear", symbol: "trash") { shelf.clear() }
                 }
             }
-            if shelf.items.isEmpty {
+            if showPhone {
+                PhoneDropPanel()
+            } else if shelf.items.isEmpty {
                 dropHint
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -523,5 +529,55 @@ extension Color {
         if s.count == 3 { s = s.map { "\($0)\($0)" }.joined() }
         guard s.count == 6, let v = UInt32(s, radix: 16) else { return nil }
         self.init(hex: v)
+    }
+}
+
+// MARK: - Drop from phone
+
+private struct PhoneDropPanel: View {
+    private var drop: PhoneDrop { .shared }
+
+    var body: some View {
+        HStack(spacing: 16) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(drop.running ? Color.white : Color.white.opacity(0.06))
+                if let url = drop.url, let img = PhoneDrop.qrImage(for: url.absoluteString, size: 220) {
+                    Image(nsImage: img).interpolation(.none).resizable().padding(8)
+                } else {
+                    Image(systemName: "qrcode").font(.system(size: 34)).foregroundStyle(Theme.tertiary)
+                }
+            }
+            .frame(width: 124, height: 124)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(drop.running ? "Scan with your phone camera" : "Send from your phone")
+                    .font(.system(size: 13, weight: .semibold))
+                Text(drop.running
+                     ? "iPhone or Android — opens a page in the browser, no app needed. Photos and files land here on the Shelf; text goes to your clipboard. Phone and Mac must be on the same Wi-Fi."
+                     : "Turns on a private upload page for your Mac on this Wi-Fi network. Only someone with the QR code's secret link can send.")
+                    .font(.system(size: 10.5)).foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true)
+                if let url = drop.url, drop.running {
+                    Text("Not opening? Type \(url.host ?? ""):\(drop.port) — or tap Copy link")
+                        .font(.system(size: 9.5)).foregroundStyle(Theme.tertiary)
+                }
+                if let e = drop.error { Text(e).font(.system(size: 10)).foregroundStyle(.red) }
+                HStack(spacing: 6) {
+                    if drop.running {
+                        PillButton(title: "Copy link", symbol: "link") {
+                            let pb = NSPasteboard.general; pb.clearContents()
+                            pb.setString(drop.url?.absoluteString ?? "", forType: .string)
+                        }
+                        PillButton(title: "Turn off", symbol: "power") { drop.stop() }
+                        if drop.receiving > 0 {
+                            ProgressView().controlSize(.small)
+                            Text("Receiving \(drop.receiving)…").font(.system(size: 10)).foregroundStyle(Theme.secondary)
+                        }
+                    } else {
+                        PillButton(title: "Turn on", symbol: "antenna.radiowaves.left.and.right") { drop.start() }
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 }
