@@ -265,6 +265,11 @@ private struct AISettings: View {
                 }
                 Toggle("Banner when an agent finishes", isOn: $s.notifyAgentFinished)
                 Toggle("Banner when Claude needs my input", isOn: $s.notifyAgentWaiting)
+                Toggle("Ask me in the notch (Claude Code approvals)", isOn: Binding(
+                    get: { AgentApprovals.shared.installed }, set: { AgentApprovals.shared.setEnabled($0) }))
+                Text("Adds a PermissionRequest hook to ~/.claude/settings.json (a backup is saved next to it). Claude Code then asks Allow / Always / Deny here in the notch; if MyNotch is closed or you don't answer within 3 minutes, the normal terminal prompt appears. New Claude sessions pick it up.")
+                    .font(.caption).foregroundStyle(.secondary)
+                if let e = AgentApprovals.shared.error { Text(e).font(.caption).foregroundStyle(.red) }
                 Picker("History", selection: $s.historyDays) {
                     Text("4 weeks").tag(28); Text("12 weeks").tag(84); Text("6 months").tag(182)
                 }

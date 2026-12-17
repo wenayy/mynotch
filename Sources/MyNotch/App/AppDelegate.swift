@@ -35,6 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ScreenTime.shared.start()
         TimerEngine.shared.start()
         HUDService.shared.apply(s.hudMode)
+        _ = PhoneDrop.shared
+        _ = AgentApprovals.shared   // resumes the iPhone upload page if the user left it on
 
         manager.start()
         HotKeyCenter.shared.apply(s.hotKey)

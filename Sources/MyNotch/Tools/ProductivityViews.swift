@@ -239,8 +239,12 @@ struct StatsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker("", selection: $page) { ForEach(Page.allCases, id: \.self) { Text($0.rawValue) } }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 220).controlSize(.small)
+            HStack {
+                Picker("", selection: $page) { ForEach(Page.allCases, id: \.self) { Text($0.rawValue) } }
+                    .pickerStyle(.segmented).labelsHidden().frame(width: 220).controlSize(.small)
+                Spacer()
+                KeepAwakeControl()
+            }
             if page == .system { system } else { screenTime }
         }
         .onAppear { s.attach() }
@@ -476,6 +480,31 @@ private struct NoteRow: View {
         .contextMenu {
             Button("Copy Text") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(note.text, forType: .string) }
             Button("Delete", role: .destructive, action: onDelete)
+        }
+    }
+}
+
+// MARK: - Keep Mac Awake
+
+struct KeepAwakeControl: View {
+    private var awake: KeepAwake { .shared }
+
+    var body: some View {
+        if let until = awake.until {
+            TimelineView(.periodic(from: .now, by: 30)) { _ in
+                PillButton(title: until == .distantFuture ? "Staying awake" : "Awake · \(Fmt.duration(until.timeIntervalSinceNow, short: true)) left",
+                           symbol: "cup.and.saucer.fill", prominent: true) { awake.turnOff() }
+                    .help("Click to let the Mac sleep again")
+            }
+        } else {
+            Menu {
+                Button("For 1 hour") { awake.turnOn(for: 3600) }
+                Button("For 3 hours") { awake.turnOn(for: 3 * 3600) }
+                Button("Until I turn it off") { awake.turnOn(for: nil) }
+            } label: {
+                Label("Keep awake", systemImage: "cup.and.saucer").font(.system(size: 11, weight: .semibold))
+            }
+            .menuStyle(.borderlessButton).fixedSize().help("Stop the Mac and display from sleeping")
         }
     }
 }
