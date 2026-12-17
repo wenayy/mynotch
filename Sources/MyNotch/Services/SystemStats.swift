@@ -106,7 +106,7 @@ final class SystemStats {
 
     func detach() {
         consumers = max(0, consumers - 1)
-        if consumers == 0 { fastTimer?.invalidate(); fastTimer = nil }
+        if consumers == 0 { fastTimer?.invalidate(); fastTimer = nil; prevNet = nil; netDown = 0; netUp = 0 }
     }
 
     private func sample() {
@@ -189,7 +189,7 @@ final class SystemStats {
                 // Counters are 32-bit on some interfaces and rounded to 1 KB for privacy:
                 // handle wrap-around and smooth over a few samples.
                 func delta(_ a: UInt64, _ b: UInt64) -> Double {
-                    b >= a ? Double(b - a) : (a < 1 << 32 ? Double((1 << 32) - a + b) : 0)
+                    b >= a ? Double(b - a) : 0   // 64-bit counters: a drop means an interface went away
                 }
                 netDown = netDown * 0.5 + delta(prev.rx, rx) / dt * 0.5
                 netUp = netUp * 0.5 + delta(prev.tx, tx) / dt * 0.5
