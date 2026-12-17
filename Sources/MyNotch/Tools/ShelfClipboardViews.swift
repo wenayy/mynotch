@@ -543,13 +543,15 @@ private struct PhoneDropPanel: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous).fill(drop.running ? Color.white : Color.white.opacity(0.06))
                 if let url = drop.url, let img = PhoneDrop.qrImage(for: url.absoluteString, size: 220) {
                     Image(nsImage: img).interpolation(.none).resizable().padding(8)
+                } else if drop.running || drop.starting {
+                    ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: "qrcode").font(.system(size: 34)).foregroundStyle(Theme.tertiary)
                 }
             }
             .frame(width: 124, height: 124)
             VStack(alignment: .leading, spacing: 6) {
-                Text(drop.running ? "Scan with your phone camera" : "Send from your phone")
+                Text(drop.running ? (drop.url == nil ? "Connect this Mac to Wi-Fi" : "Scan with your phone camera") : "Send from your phone")
                     .font(.system(size: 13, weight: .semibold))
                 Text(drop.running
                      ? "iPhone or Android — opens a page in the browser, no app needed. Photos and files land here on the Shelf; text goes to your clipboard. Phone and Mac must be on the same Wi-Fi."
@@ -579,5 +581,6 @@ private struct PhoneDropPanel: View {
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .onAppear { if !drop.running { drop.start() } }   // opening the panel is the intent to receive
     }
 }

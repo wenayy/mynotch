@@ -12,6 +12,7 @@ final class PhoneDrop {
     static let shared = PhoneDrop()
 
     private(set) var running = false
+    var starting: Bool { listener != nil && !running }
     private(set) var error: String?
     private(set) var port: UInt16 = 0
     private(set) var receiving = 0             // uploads in flight, for the UI
@@ -126,10 +127,8 @@ final class PhoneDrop {
         guard let out = f.outputImage else { return nil }
         let scale = max(1, floor(size / out.extent.width))
         let scaled = out.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let rep = NSCIImageRep(ciImage: scaled)
-        let img = NSImage(size: rep.size)
-        img.addRepresentation(rep)
-        return img
+        guard let cg = CIContext(options: [.useSoftwareRenderer: false]).createCGImage(scaled, from: scaled.extent) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
 
     // MARK: Connections (all on `queue`)
