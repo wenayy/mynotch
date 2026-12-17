@@ -92,4 +92,20 @@ struct AgentSession: Identifiable, Equatable {
     var entrypoint: String?
 
     var projectName: String { (cwd as NSString).lastPathComponent }
+
+    /// Which app the session runs in — the terminal CLI, the desktop app or an editor.
+    var sourceLabel: String {
+        let e = (entrypoint ?? "").lowercased()
+        switch source {
+        case .codex:
+            if e.contains("desktop") { return "Codex app" }
+            if e.contains("vscode") || e.contains("ide") { return "Codex · editor" }
+            return "Codex CLI"
+        case .claude:
+            if e.contains("desktop") { return "Claude app" }
+            if e.contains("vscode") || e.contains("jetbrains") || e.contains("ide") { return "Claude · editor" }
+            if e.hasPrefix("sdk") { return "Claude · SDK" }
+            return "Claude CLI"
+        }
+    }
 }

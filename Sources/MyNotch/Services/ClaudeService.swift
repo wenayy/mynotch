@@ -66,7 +66,17 @@ final class ClaudeService {
 
     private func fetchLimitsIfDue(force: Bool = false) {
         guard settings.claudeEnabled, settings.claudeLimitsEnabled, !limitsLoading else { return }
-        guard force || Date() >= nextFetch else { return }
+        // A window that just reset makes the shown number wrong; drop it and refetch right away.
+        let now = Date()
+        if var l = limits, [l.session, l.weekly].contains(where: { ($0?.resetsAt ?? .distantFuture) <= now }) {
+            for kp in [\ClaudeLimits.session, \ClaudeLimits.weekly] where (l[keyPath: kp]?.resetsAt ?? .distantFuture) <= now {
+                l[keyPath: kp]?.percent = 0
+                l[keyPath: kp]?.resetsAt = nil
+            }
+            limits = l
+            if failures == 0 { nextFetch = now }
+        }
+        guard force || now >= nextFetch else { return }
         limitsLoading = true
         let version = cliVersion
         ioQueue.async { [weak self] in
@@ -155,6 +165,15 @@ final class ClaudeService {
         var l = ClaudeLimits()
         l.session = window("five_hour", "Session", 300)
         l.weekly = window("seven_day", "Weekly", 10080)
+        // Newer responses carry unrounded figures; prefer them.
+        for item in json["limits"] as? [[String: Any]] ?? [] {
+            guard let precise = (item["percent_precise"] as? NSNumber)?.doubleValue else { continue }
+            switch item["kind"] as? String {
+            case "session": l.session?.percent = precise
+            case "weekly_all": l.weekly?.percent = precise
+            default: break
+            }
+        }
         l.weeklyOpus = window("seven_day_opus", "Opus weekly", 10080)
         l.weeklySonnet = window("seven_day_sonnet", "Sonnet weekly", 10080)
         if let e = json["extra_usage"] as? [String: Any] {

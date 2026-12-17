@@ -7,6 +7,14 @@ struct AIUsageView: View {
     private var ai: AIUsageCenter { .shared }
 
     var body: some View {
+        if let req = AgentApprovals.shared.pending.first {
+            ApprovalCard(req: req, more: AgentApprovals.shared.pending.count - 1)
+        } else {
+            pages
+        }
+    }
+
+    private var pages: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 4) {
                 ForEach(Page.allCases, id: \.self) { p in
@@ -261,7 +269,7 @@ private struct SessionRow: View {
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
                         Text(session.name).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                        Text(session.source == .claude ? "Claude" : "Codex").font(.system(size: 9, weight: .bold))
+                        Text(session.sourceLabel).font(.system(size: 9, weight: .bold))
                             .foregroundStyle(Theme.tertiary)
                     }
                     Text(session.cwd.replacingOccurrences(of: Paths.home.path, with: "~"))
@@ -271,8 +279,8 @@ private struct SessionRow: View {
                 TimelineView(.periodic(from: .now, by: 5)) { _ in
                     Text(statusText).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(color)
                 }
-                if session.pid > 0 {
-                    IconButton(symbol: "arrow.up.forward.app", size: 10, help: "Jump to terminal") { jump() }
+                if session.pid > 0 || session.sourceLabel == "Codex app" {
+                    IconButton(symbol: "arrow.up.forward.app", size: 10, help: "Jump to session") { jump() }
                 }
                 if FileManager.default.fileExists(atPath: session.cwd) {
                     IconButton(symbol: "folder", size: 10, help: "Reveal folder") {
@@ -286,14 +294,17 @@ private struct SessionRow: View {
     private var statusText: String {
         let since = Fmt.duration(Date().timeIntervalSince(session.statusSince), short: true)
         switch session.status {
-        case .busy: return session.source == .codex ? "Active" : "Working · \(since)"
+        case .busy: return "Working · \(since)"
         case .waiting: return "Needs you · \(session.waitingFor ?? "input")"
         case .idle: return "Idle · \(since)"
         }
     }
 
     private func jump() {
-        if session.pid > 0 { AppInfo.activateHostApp(ofPID: session.pid) }
+        if session.pid > 0 { _ = AppInfo.activateHostApp(ofPID: session.pid) }
+        else if session.sourceLabel == "Codex app" {
+            NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.codex").first?.activate()
+        }
         NotchManager.shared?.closeAll()
     }
 }
@@ -459,5 +470,49 @@ private struct MiniTrend: View {
                 .foregroundStyle(Theme.secondary).frame(width: 36, alignment: .trailing)
         }
         .frame(height: 18)
+    }
+}
+
+// MARK: - Approvals
+
+private struct ApprovalCard: View {
+    var req: AgentApprovals.Request
+    var more: Int
+    private var center: AgentApprovals { .shared }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle().fill(Color.yellow.opacity(0.18)).frame(width: 26, height: 26)
+                    Image(systemName: "hand.raised.fill").font(.system(size: 11, weight: .bold)).foregroundStyle(.yellow)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Claude wants to use \(req.tool)").font(.system(size: 12.5, weight: .semibold))
+                    Text(req.project.isEmpty ? "Claude Code" : req.project).font(.system(size: 10)).foregroundStyle(Theme.tertiary)
+                }
+                Spacer()
+                if more > 0 { Text("+\(more) waiting").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.secondary) }
+            }
+            ScrollView(.vertical, showsIndicators: false) {
+                Text(req.summary).font(.system(size: 11, design: .monospaced)).foregroundStyle(.white.opacity(0.9))
+                    .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+            }
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.06)))
+            .frame(maxHeight: .infinity)
+            HStack(spacing: 6) {
+                PillButton(title: "Allow", symbol: "checkmark", prominent: true) { center.resolve(req.id, .allow) }
+                    .keyboardShortcut(.return, modifiers: [])
+                if req.canAlways {
+                    PillButton(title: "Always allow", symbol: "checkmark.seal") { center.resolve(req.id, .always) }
+                        .help("Allow and remember Claude Code's suggested rule")
+                }
+                PillButton(title: "Deny", symbol: "xmark", tint: .red) { center.resolve(req.id, .deny) }
+                Spacer()
+                PillButton(title: "Answer in terminal", symbol: "terminal") { center.resolve(req.id, .terminal) }
+                    .help("Hand this prompt back to Claude Code's own window")
+            }
+        }
     }
 }

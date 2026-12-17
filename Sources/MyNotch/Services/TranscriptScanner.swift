@@ -314,8 +314,12 @@ final class CodexTranscriptIndex {
         var lastOutput = 0
         var project: Int32 = -1
         var entries: [Entry] = []
-        var lastActivity: Double = 0
+        var running = false             // last task_started has no task_complete / turn_aborted yet
+        var taskStart: Double = 0
+        var origin = ""
     }
+
+    struct Active { var project: String; var since: Date; var path: String; var origin: String }
 
     private var files: [String: State] = [:]
     private(set) var projects: [String] = []
@@ -337,10 +341,16 @@ final class CodexTranscriptIndex {
     private static let kTurnContext = bytes("\"type\":\"turn_context\"")
     private static let kCwd = bytes("\"cwd\":\"")
     private static let kRateLimits = bytes("\"rate_limits\":{")
+    private static let kOriginator = bytes("\"originator\":\"")
+    private static let kTaskStarted = bytes("\"type\":\"task_started\"")
+    private static let kTaskComplete = bytes("\"type\":\"task_complete\"")
+    private static let kTurnAborted = bytes("\"type\":\"turn_aborted\"")
+    /// A task with no file writes for this long was killed (app quit, crash) rather than still running.
+    static let staleAfter: TimeInterval = 20 * 60
 
     struct Result {
         var entries: [Entry]
-        var active: [(project: String, lastActivity: Date, path: String)]
+        var active: [Active]
     }
 
     func refresh(days: Int) -> Result {
@@ -354,13 +364,20 @@ final class CodexTranscriptIndex {
             guard size != st.cursor.size || mtime != st.cursor.mtime else { continue }
             let startOffset = st.cursor.offset
             let newOffset = forEachLine(in: url, from: startOffset) { line in
-                if st.project < 0, line.contains(Self.kMeta) || line.contains(Self.kTurnContext),
-                   let cwd = line.firstString(Self.kCwd) {
+                if line.contains(Self.kMeta) {
+                    if let cwd = line.firstString(Self.kCwd) { st.project = intern((cwd as NSString).lastPathComponent) }
+                    st.origin = line.firstString(Self.kOriginator) ?? st.origin
+                } else if st.project < 0, line.contains(Self.kTurnContext), let cwd = line.firstString(Self.kCwd) {
                     st.project = intern((cwd as NSString).lastPathComponent)
                 }
+                if line.contains(Self.kTaskStarted) {
+                    st.running = true
+                    st.taskStart = line.isoTime(at: line.find(Self.kTime), needleLength: Self.kTime.count) ?? Date().timeIntervalSince1970
+                    return
+                }
+                if line.contains(Self.kTaskComplete) || line.contains(Self.kTurnAborted) { st.running = false; return }
                 guard line.contains(Self.kTokenCount),
                       let t = line.isoTime(at: line.find(Self.kTime), needleLength: Self.kTime.count) else { return }
-                st.lastActivity = max(st.lastActivity, t)
                 if let u = line.find(Self.kTotalUsage) {
                     let total = line.int(after: Self.kTotal, from: u)
                     let out = line.int(after: Self.kOutput, from: u)
@@ -387,15 +404,17 @@ final class CodexTranscriptIndex {
             st.cursor.mtime = mtime
             files[path] = st
         }
+        let live = Set(list.map { $0.0.path })
+        for path in files.keys where !live.contains(path) { files[path] = nil }
         let minTime = cutoff.timeIntervalSince1970
         let entries = files.values.flatMap { $0.entries }.filter { $0.time >= minTime }
         let now = Date().timeIntervalSince1970
-        let active = files.compactMap { path, st -> (String, Date, String)? in
-            guard now - st.lastActivity < 45 else { return nil }
+        let active = files.compactMap { path, st -> Active? in
+            guard st.running, now - st.cursor.mtime.timeIntervalSince1970 < Self.staleAfter else { return nil }
             let name = st.project >= 0 ? projects[Int(st.project)] : "Codex"
-            return (name, Date(timeIntervalSince1970: st.lastActivity), path)
+            return Active(project: name, since: Date(timeIntervalSince1970: st.taskStart), path: path, origin: st.origin)
         }
-        return Result(entries: entries, active: active.map { (project: $0.0, lastActivity: $0.1, path: $0.2) })
+        return Result(entries: entries, active: active)
     }
 
     func projectName(_ i: Int32) -> String { i >= 0 && Int(i) < projects.count ? projects[Int(i)] : "Other" }

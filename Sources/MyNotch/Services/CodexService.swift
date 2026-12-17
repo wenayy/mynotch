@@ -36,7 +36,11 @@ final class CodexService {
     @ObservationIgnored private var failures = 0
     @ObservationIgnored private var timers: [Timer] = []
     @ObservationIgnored private var wasActive = Set<String>()
-    @ObservationIgnored private lazy var codexPath: String? = Shell.which("codex")
+    @ObservationIgnored private lazy var codexPath: String? = Shell.which("codex") ?? {
+        // The Codex desktop app (ChatGPT.app) bundles its own CLI.
+        let bundled = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+        return FileManager.default.isExecutableFile(atPath: bundled) ? bundled : nil
+    }()
 
     private var settings: AppSettings { .shared }
 
@@ -213,7 +217,7 @@ final class CodexService {
             let stats = CodexService.aggregate(r.entries, days: days, index: self.index)
             let sessions = r.active.map {
                 AgentSession(id: $0.path, source: .codex, pid: 0, name: $0.project, cwd: $0.project,
-                             status: .busy, waitingFor: nil, statusSince: $0.lastActivity, startedAt: nil, entrypoint: "codex")
+                             status: .busy, waitingFor: nil, statusSince: $0.since, startedAt: $0.since, entrypoint: $0.origin)
             }
             DispatchQueue.main.async {
                 self.scanning = false
@@ -221,9 +225,12 @@ final class CodexService {
                 self.statsReady = true
                 let ids = Set(sessions.map(\.id))
                 for gone in self.wasActive.subtracting(ids) where self.settings.notifyAgentFinished {
-                    let name = self.active.first { $0.id == gone }?.name ?? "Codex"
-                    PeekCenter.shared.post(Peek(symbol: "checkmark.circle.fill", tint: .codex, title: "Codex went quiet · \(name)",
-                                                subtitle: "No new activity for a bit", tool: .ai, duration: 3.5, style: .success, short: "Codex done"))
+                    guard let s = self.active.first(where: { $0.id == gone }) else { continue }
+                    let took = Date().timeIntervalSince(s.statusSince)
+                    guard took > 4 else { continue }
+                    PeekCenter.shared.post(Peek(symbol: "checkmark.circle.fill", tint: .codex, title: "Codex finished · \(s.name)",
+                                                subtitle: "\(s.sourceLabel) · took \(Fmt.duration(took, short: true))", tool: .ai,
+                                                duration: 3.5, style: .success, short: "Codex done"))
                 }
                 self.wasActive = ids
                 if sessions != self.active { withAnimation { self.active = sessions } }
