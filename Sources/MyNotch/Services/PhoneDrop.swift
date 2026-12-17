@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 import CoreImage.CIFilterBuiltins
 import Network
 import SystemConfiguration
@@ -16,6 +17,13 @@ final class PhoneDrop {
     private(set) var error: String?
     private(set) var port: UInt16 = 0
     private(set) var receiving = 0             // uploads in flight, for the UI
+    private(set) var lastSeen: Date?           // last time the phone page talked to us
+
+    /// Files the user chose to send to the phone; the phone page lists them for download.
+    struct Outgoing: Identifiable, Equatable { let id: String; let url: URL; var name: String { url.lastPathComponent } }
+    private(set) var outbox: [Outgoing] = [] { didSet { let o = outbox; lock.withLock { outboxSnapshot = o } } }
+    @ObservationIgnored private let lock = NSLock()
+    @ObservationIgnored private var outboxSnapshot: [Outgoing] = []
 
     static let maxFileBytes = 2_000_000_000    // 2 GB per file
     static let maxTextBytes = 1_000_000
@@ -41,34 +49,39 @@ final class PhoneDrop {
 
     // MARK: Lifecycle
 
+    /// Fixed port first so a saved phone bookmark keeps working; later ones only if it's taken.
+    private static let ports: [UInt16] = [51515, 51516, 51517, 51518]
+
     func start() {
         guard listener == nil else { return }
         UserDefaults.standard.set(true, forKey: "phoneDropEnabled")
         error = nil
-        for candidate: UInt16 in [51515, 51516, 51517, 0] {
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
-            guard let l = try? NWListener(using: params, on: candidate == 0 ? .any : NWEndpoint.Port(rawValue: candidate)!) else { continue }
-            l.newConnectionHandler = { [weak self] c in self?.accept(c) }
-            l.stateUpdateHandler = { [weak self, weak l] state in
-                DispatchQueue.main.async {
-                    guard let self, let l, self.listener === l else { return }
-                    switch state {
-                    case .ready:
-                        self.port = l.port?.rawValue ?? 0
-                        self.running = true
-                    case .failed(let e):
-                        self.error = "Couldn't start: \(e.localizedDescription)"
-                        self.stop(keepEnabled: true)
-                    default: break
-                    }
+        listen(at: 0)
+    }
+
+    private func listen(at index: Int) {
+        guard index < Self.ports.count else { error = "Ports 51515–51518 are all busy"; return }
+        // No allowLocalEndpointReuse: with SO_REUSEPORT a second process could share the port
+        // and silently take half the uploads.
+        guard let l = try? NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: Self.ports[index])!) else { return listen(at: index + 1) }
+        l.newConnectionHandler = { [weak self] c in self?.accept(c) }
+        l.stateUpdateHandler = { [weak self, weak l] state in
+            DispatchQueue.main.async {
+                guard let self, let l, self.listener === l else { return }
+                switch state {
+                case .ready:
+                    self.port = l.port?.rawValue ?? 0
+                    self.running = true
+                case .failed, .waiting:
+                    l.cancel()
+                    self.listener = nil
+                    self.listen(at: index + 1)
+                default: break
                 }
             }
-            listener = l
-            l.start(queue: queue)
-            return
         }
-        error = "No free port"
+        listener = l
+        l.start(queue: queue)
     }
 
     func stop(keepEnabled: Bool = false) {
@@ -148,6 +161,32 @@ final class PhoneDrop {
 
     fileprivate func deliver(file: URL) {
         DispatchQueue.main.async { ShelfStore.shared.add(urls: [file], fromPhone: true) }
+    }
+
+    // MARK: Mac → phone
+
+    func send(_ urls: [URL]) {
+        let fresh = urls.filter { u in u.isFileURL && !outbox.contains { $0.url == u } }
+            .map { Outgoing(id: UUID().uuidString.prefix(12).lowercased(), url: $0) }
+        guard !fresh.isEmpty else { return }
+        outbox.append(contentsOf: fresh)
+        if !running { start() }
+        PeekCenter.shared.post(Peek(symbol: "arrow.up.forward.app.fill", tint: .accentColor,
+                                    title: fresh.count == 1 ? "Ready on your phone" : "\(fresh.count) files ready on your phone",
+                                    subtitle: "Open the MyNotch page on your phone to download", tool: .shelf, duration: 3, short: "On phone"))
+    }
+
+    func unsend(_ id: String) { outbox.removeAll { $0.id == id } }
+    func clearOutbox() { outbox.removeAll() }
+
+    fileprivate func outgoing() -> [Outgoing] {
+        lock.withLock { outboxSnapshot }.filter { FileManager.default.fileExists(atPath: $0.url.path) }
+    }
+
+    fileprivate func seen() { DispatchQueue.main.async { self.lastSeen = Date() } }
+
+    fileprivate func macClipboard() -> String {
+        DispatchQueue.main.sync { NSPasteboard.general.string(forType: .string) ?? "" }
     }
 
     fileprivate func deliver(text: String) {
@@ -247,7 +286,30 @@ private final class Client {
         guard path.count >= 2, path[0] == "d", owner.isValid(token: path[1]) else { return respond(404, "Not found") }
         let action = path.count >= 3 ? path[2] : ""
 
-        if method == "GET", action.isEmpty { return respond(200, PhonePage.html, type: "text/html; charset=utf-8") }
+        owner.seen()
+        if method == "GET" {
+            switch action {
+            case "": return respond(200, PhonePage.html, type: "text/html; charset=utf-8")
+            case "manifest.json":
+                let m = ["name": "Send to Mac", "short_name": "MyNotch", "start_url": "/d/\(owner.token)",
+                         "display": "standalone", "background_color": "#000000", "theme_color": "#000000"]
+                let d = (try? JSONSerialization.data(withJSONObject: m)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+                return respond(200, d, type: "application/manifest+json")
+            case "inbox":
+                let list = owner.outgoing().map { o -> [String: Any] in
+                    let size = (try? o.url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    return ["id": o.id, "name": o.name, "size": size]
+                }
+                let d = (try? JSONSerialization.data(withJSONObject: list)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+                return respond(200, d, type: "application/json")
+            case "clipboard":
+                return respond(200, owner.macClipboard())
+            case "get":
+                guard path.count >= 4, let o = owner.outgoing().first(where: { $0.id == path[3] }) else { return respond(404, "Not found") }
+                return respondFile(o.url)
+            default: return respond(404, "Not found")
+            }
+        }
         guard method == "POST" else { return respond(405, "Method not allowed") }
         if headers["transfer-encoding"] != nil { return respond(411, "Length required") }
         guard let len = headers["content-length"].flatMap(Int.init), len >= 0 else { return respond(411, "Length required") }
@@ -311,6 +373,30 @@ private final class Client {
         if let code, let msg { respond(code, msg) } else { close() }
     }
 
+    /// Streams a file in 1 MB chunks so a big video never sits in memory.
+    private func respondFile(_ url: URL) {
+        guard let h = try? FileHandle(forReadingFrom: url),
+              let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { return respond(404, "Not found") }
+        let name = url.lastPathComponent
+        let ascii = name.unicodeScalars.map { $0.isASCII && $0 != "\"" && $0.value >= 32 ? String($0) : "_" }.joined()
+        let utf = name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ascii
+        let type = (UTType(filenameExtension: url.pathExtension)?.preferredMIMEType) ?? "application/octet-stream"
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\nContent-Length: \(size)\r\n"
+            + "Content-Disposition: attachment; filename=\"\(ascii)\"; filename*=UTF-8''\(utf)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        // Idle timer (touched per chunk) or a failed send ends the stream via close().
+        func pump() {
+            guard !done, let chunk = try? h.read(upToCount: 1 << 20), !chunk.isEmpty else {
+                try? h.close(); close(); return
+            }
+            c.send(content: chunk, completion: .contentProcessed { [self] err in
+                if err != nil { try? h.close(); close() } else { touch(); pump() }
+            })
+        }
+        c.send(content: Data(head.utf8), completion: .contentProcessed { [self] err in
+            if err != nil { try? h.close(); close() } else { pump() }
+        })
+    }
+
     private func respond(_ code: Int, _ body: String, type: String = "text/plain; charset=utf-8") {
         guard !done else { return }
         if code >= 400, sinkURL != nil { try? sink?.close(); sink = nil; try? FileManager.default.removeItem(at: sinkURL!); sinkURL = nil }
@@ -338,7 +424,7 @@ private enum PhonePage {
     <!doctype html><html><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="apple-mobile-web-app-capable" content="yes"><meta name="theme-color" content="#000">
-    <title>Send to MyNotch</title>
+    <title>MyNotch</title><script>document.write('<link rel="manifest" href="'+location.pathname.replace(/\\/$/,'')+'/manifest.json">')</script>
     <style>
     :root{color-scheme:dark}*{box-sizing:border-box}
     body{margin:0;font:17px -apple-system,system-ui;background:#000;color:#f5f5f7;padding:max(24px,env(safe-area-inset-top)) 20px 40px}
@@ -352,7 +438,13 @@ private enum PhonePage {
     .row span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .ok{color:#30d158}.err{color:#ff453a}.mute{color:#8e8e93}
     </style></head><body>
-    <h1>Send to Mac</h1><p class="sub">Lands in your MyNotch Shelf. Keep this page open until each item says Sent.</p>
+    <h1>MyNotch</h1><p class="sub">Phone ⇄ Mac over your Wi-Fi.</p>
+    <div id="tip" class="card mute" style="font-size:14px;display:none">Tip: add this page to your Home Screen (Share → Add to Home Screen, or ⋮ → Add to Home screen). Next time just tap it — no scanning.
+    <a href="#" id="tipx" style="color:#0a84ff;margin-left:6px">Got it</a></div>
+    <div id="off" class="card err" style="display:none;font-size:14px">Can't reach your Mac. Is it awake, on the same Wi-Fi, with From phone turned on?</div>
+    <div class="card"><b>From your Mac</b><div id="inbox" class="mute" style="font-size:14px;margin-top:8px">Nothing yet — on the Mac, right-click a Shelf item → Send to phone.</div>
+    <button class="alt" id="gc" style="margin-top:12px">Get Mac clipboard</button></div>
+    <h2 style="font-size:20px;margin:22px 0 10px">Send to Mac</h2>
     <div class="card"><label class="btn" for="f">Choose photos or files</label>
     <input id="f" type="file" multiple><div id="list"></div></div>
     <div class="card"><textarea id="t" placeholder="Text or a link — it'll be on your Mac's clipboard"></textarea>
@@ -376,6 +468,28 @@ private enum PhonePage {
       try{const r=await fetch(base+'/text',{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:t.value});
         if(r.ok){ts.textContent='On your clipboard ✓';ts.className='ok';t.value=''}else{ts.textContent=await r.text();ts.className='err'}}
       catch(_){ts.textContent='Mac unreachable — same Wi-Fi?';ts.className='err'}};
+    function fmt(n){return n>1e9?(n/1e9).toFixed(1)+' GB':n>1e6?(n/1e6).toFixed(1)+' MB':Math.max(1,Math.round(n/1e3))+' KB'}
+    let last='';
+    async function poll(){if(document.visibilityState!=='visible')return;
+      try{const r=await fetch(base+'/inbox',{cache:'no-store'});const l=await r.json();document.getElementById('off').style.display='none';
+        const k=JSON.stringify(l);if(k===last)return;last=k;const box=document.getElementById('inbox');
+        if(!l.length){box.className='mute';box.textContent='Nothing yet — on the Mac, right-click a Shelf item → Send to phone.';return}
+        box.className='';box.textContent='';for(const f of l){const r=document.createElement('div');r.className='row';
+          const a=document.createElement('a');a.href=base+'/get/'+f.id;a.download=f.name;a.textContent=f.name;a.style.color='#0a84ff';
+          a.style.overflow='hidden';a.style.textOverflow='ellipsis';a.style.whiteSpace='nowrap';
+          const s=document.createElement('span');s.className='mute';s.textContent=fmt(f.size);r.append(a,s);box.append(r)}}
+      catch(_){document.getElementById('off').style.display='block'}}
+    poll();setInterval(poll,3000);document.addEventListener('visibilitychange',poll);
+    document.getElementById('gc').onclick=async()=>{const b=document.getElementById('gc');
+      try{const t=await (await fetch(base+'/clipboard',{cache:'no-store'})).text();
+        if(!t){b.textContent='Mac clipboard is empty';return}
+        const ta=document.getElementById('t');ta.value=t;ta.focus();ta.select();
+        let ok=false;try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(t);ok=true}else{ok=document.execCommand('copy')}}catch(_){}
+        b.textContent=ok?'Copied to phone ✓':'Selected below — tap Copy';}catch(_){b.textContent='Mac unreachable'}
+      setTimeout(()=>b.textContent='Get Mac clipboard',2500)};
+    const standalone=window.matchMedia('(display-mode: standalone)').matches||navigator.standalone;
+    if(!standalone&&!localStorage.tipDone)document.getElementById('tip').style.display='block';
+    document.getElementById('tipx').onclick=e=>{e.preventDefault();localStorage.tipDone=1;document.getElementById('tip').style.display='none'};
     </script></body></html>
     """
 }

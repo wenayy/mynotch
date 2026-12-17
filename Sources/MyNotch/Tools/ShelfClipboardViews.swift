@@ -8,6 +8,7 @@ struct ShelfView: View {
     private var shelf: ShelfStore { .shared }
     @State private var targeted = false
     @State private var showPhone = false
+    @State private var fresh: UUID?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -26,16 +27,28 @@ struct ShelfView: View {
             } else if shelf.items.isEmpty {
                 dropHint
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(shelf.items) { ShelfTile(item: $0) }
+                ScrollViewReader { proxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(shelf.items) { ShelfTile(item: $0, isNew: $0.id == fresh) }
+                        }
+                        .padding(.vertical, 4)
                     }
-                    .padding(.vertical, 4)
+                    .onChange(of: shelf.items.last?.id) { _, id in
+                        guard let id else { return }
+                        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { proxy.scrollTo(id, anchor: .trailing) }
+                    }
                 }
                 .frame(maxHeight: .infinity)
             }
         }
         .onDrop(of: [.fileURL, .url, .image, .plainText], isTargeted: $targeted) { shelf.accept($0) }
+        // Something arrived from the phone: leave the QR panel and show it on the Shelf, highlighted.
+        .onChange(of: shelf.items.count) { old, new in
+            guard new > old, let last = shelf.items.last, last.fromPhone else { return }
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { showPhone = false; fresh = last.id }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if fresh == last.id { withAnimation { fresh = nil } } }
+        }
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(targeted ? Theme.accent : .clear, lineWidth: 1.5))
     }
 
@@ -54,6 +67,7 @@ struct ShelfView: View {
 
 private struct ShelfTile: View {
     var item: ShelfItem
+    var isNew = false
     @State private var thumb: NSImage?
     @State private var hover = false
 
@@ -78,6 +92,15 @@ private struct ShelfTile: View {
         }
         .padding(6)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(hover ? Color.white.opacity(0.07) : .clear))
+        .overlay(alignment: .topLeading) {
+            if item.fromPhone {
+                Image(systemName: "iphone").font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
+                    .padding(4).background(Circle().fill(Theme.accent)).offset(x: 2, y: 2)
+                    .help("Sent from your phone")
+            }
+        }
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.accent, lineWidth: isNew ? 2 : 0))
+        .scaleEffect(isNew ? 1.04 : 1)
         .onHover { hover = $0 }
         .onAppear { ShelfStore.shared.thumbnail(for: item, size: 144) { thumb = $0 } }
         .onTapGesture(count: 2) { NSWorkspace.shared.open(item.url) }
@@ -97,6 +120,7 @@ private struct ShelfTile: View {
             Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
             Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.writeObjects([item.url as NSURL]) }
             Button("AirDrop") { ShelfStore.shared.airDrop([item.url]) }
+            Button("Send to phone") { PhoneDrop.shared.send([item.url]) }
             if ConverterStore.isSupported(item.url) {
                 Button("Convert…") {
                     ConverterStore.shared.add([item.url])
@@ -560,6 +584,18 @@ private struct PhoneDropPanel: View {
                 if let url = drop.url, drop.running {
                     Text("Not opening? Type \(url.host ?? ""):\(drop.port) — or tap Copy link")
                         .font(.system(size: 9.5)).foregroundStyle(Theme.tertiary)
+                }
+                if drop.running {
+                    Text(drop.lastSeen != nil ? "Already scanned? Just open the saved MyNotch page on your phone — same link every time."
+                                              : "Scan once, then add the page to your phone's Home Screen — no scanning next time.")
+                        .font(.system(size: 9.5)).foregroundStyle(Theme.tertiary)
+                }
+                if !drop.outbox.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.up.forward.app").font(.system(size: 10)).foregroundStyle(Theme.accent)
+                        Text("\(drop.outbox.count) waiting on your phone's page").font(.system(size: 10, weight: .semibold))
+                        Button("Clear") { drop.clearOutbox() }.buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(Theme.secondary)
+                    }
                 }
                 if let e = drop.error { Text(e).font(.system(size: 10)).foregroundStyle(.red) }
                 HStack(spacing: 6) {

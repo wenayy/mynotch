@@ -10,6 +10,8 @@ struct ShelfItem: Codable, Identifiable, Equatable {
     var id = UUID()
     var path: String
     var added = Date()
+    var phone: Bool?            // optional so older shelf.json files still decode
+    var fromPhone: Bool { phone == true }
     var url: URL { URL(fileURLWithPath: path) }
     var name: String { (path as NSString).lastPathComponent }
 }
@@ -35,13 +37,15 @@ final class ShelfStore {
                 if (try? FileManager.default.copyItem(at: url, to: dest)) != nil { url = dest }
             }
             guard !items.contains(where: { $0.path == url.path }) else { continue }
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { items.append(ShelfItem(path: url.path)) }
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { items.append(ShelfItem(path: url.path, phone: fromPhone ? true : nil)) }
             added += 1
         }
         if added > 0 {
             save()
-            PeekCenter.shared.post(Peek(symbol: fromPhone ? "iphone.and.arrow.forward" : "tray.and.arrow.down.fill", tint: .accentColor,
-                                        title: fromPhone ? "From your phone · added to Shelf" : (added == 1 ? "Added to Shelf" : "\(added) items added to Shelf"),
+            let kind = UTType(filenameExtension: urls.first?.pathExtension ?? "")
+            let what = kind?.conforms(to: .image) == true ? "Photo" : kind?.conforms(to: .movie) == true ? "Video" : "File"
+            PeekCenter.shared.post(Peek(symbol: fromPhone ? (what == "Photo" ? "photo.fill" : what == "Video" ? "film.fill" : "doc.fill") : "tray.and.arrow.down.fill", tint: .accentColor,
+                                        title: fromPhone ? "\(what) from your phone — on the Shelf" : (added == 1 ? "Added to Shelf" : "\(added) items added to Shelf"),
                                         subtitle: urls.first?.lastPathComponent, tool: .shelf, duration: 2.2, short: added == 1 ? "Shelved" : "\(added) shelved"))
         }
     }
