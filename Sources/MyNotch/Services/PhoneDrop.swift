@@ -490,6 +490,13 @@ private enum PhonePage {
     .row{display:flex;justify-content:space-between;gap:10px;font-size:14px;padding:8px 0;border-top:1px solid #2c2c2e}
     .row span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .ok{color:#30d158}.err{color:#ff453a}.mute{color:#8e8e93}
+    .item{border-top:1px solid #2c2c2e;padding:12px 0}.item:first-child{border-top:0;padding-top:4px}
+    .txt{font-size:15px;white-space:pre-wrap;word-break:break-word;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+    .dom{font-weight:600;font-size:16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .url{color:#8e8e93;font-size:13px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .acts{display:flex;gap:8px;margin-top:10px}
+    .pill{flex:1;text-align:center;padding:11px;border-radius:12px;font:600 15px -apple-system;text-decoration:none;color:#fff;background:#2c2c2e}
+    .pill.go{background:#0a84ff}
     </style></head><body>
     <div style="display:flex;align-items:center;gap:14px;margin:4px 0 22px"><img id="logo" width="56" height="56" style="border-radius:13px" alt="">
     <div><h1 style="margin:0">MyNotch</h1><p class="sub" style="margin:2px 0 0">Phone ⇄ Mac over your Wi-Fi</p></div></div>
@@ -527,6 +534,18 @@ private enum PhonePage {
       try{const r=await fetch(base+'/text',{method:'POST',headers:{'Content-Type':'text/plain;charset=utf-8'},body:t.value});
         if(r.ok){ts.textContent='On your clipboard ✓';ts.className='ok';t.value=''}else{ts.textContent=await r.text();ts.className='err'}}
       catch(_){ts.textContent='Mac unreachable — same Wi-Fi?';ts.className='err'}};
+    // First http(s) link in the text, or null. Only http(s) so a pasted javascript: link can't run.
+    function findLink(t){const m=t.match(/https?:\\/\\/[^\\s<>"']+/i);if(!m)return null;
+      try{const u=new URL(m[0].replace(/[).,;:!?\\]]+$/,''));return /^https?:$/.test(u.protocol)?u:null}catch(_){return null}}
+    function pill(label,go){const a=document.createElement('a');a.className='pill'+(go?' go':'');a.textContent=label;a.href='#';return a}
+    function textItem(t){const it=document.createElement('div');it.className='item';
+      const u=findLink(t),onlyLink=u&&t.trim().split(/\\s+/).length===1,acts=document.createElement('div');acts.className='acts';
+      if(onlyLink){const d=document.createElement('div');d.className='dom';d.textContent=u.hostname.replace(/^www\\./,'');
+        const l=document.createElement('div');l.className='url';l.textContent=u.href;it.append(d,l)}
+      else{const x=document.createElement('div');x.className='txt';x.textContent=t;it.append(x)}
+      if(u){const o=pill(onlyLink?'Open':'Open '+u.hostname.replace(/^www\\./,''),true);o.href=u.href;o.target='_blank';o.rel='noopener noreferrer';acts.append(o)}
+      const c=pill('Copy',!u);c.onclick=e=>{e.preventDefault();c.textContent=copyText(t)?'Copied ✓':'Selected — tap Copy';
+        setTimeout(()=>c.textContent='Copy',2500)};acts.append(c);it.append(acts);return it}
     function fmt(n){return n>1e9?(n/1e9).toFixed(1)+' GB':n>1e6?(n/1e6).toFixed(1)+' MB':Math.max(1,Math.round(n/1e3))+' KB'}
     let last='';
     async function poll(){if(document.visibilityState!=='visible')return;
@@ -534,10 +553,7 @@ private enum PhonePage {
         const k=JSON.stringify(l);if(k===last)return;last=k;const box=document.getElementById('inbox');
         if(!l.length){box.className='mute';box.textContent=empty;return}
         box.className='';box.textContent='';for(const f of l){const r=document.createElement('div');r.className='row';
-          if(f.text!==undefined){const a=document.createElement('span');a.textContent=f.text.replace(/\\s+/g,' ');
-            const c=document.createElement('a');c.href='#';c.textContent='Copy';c.style.color='#0a84ff';c.style.flexShrink='0';
-            c.onclick=e=>{e.preventDefault();c.textContent=copyText(f.text)?'Copied ✓':'Selected — tap Copy';setTimeout(()=>c.textContent='Copy',2500)};
-            r.append(a,c);box.append(r);continue}
+          if(f.text!==undefined){box.append(textItem(f.text));continue}
           const a=document.createElement('a');a.href=base+'/get/'+f.id;a.download=f.name;a.textContent=f.name;a.style.color='#0a84ff';
           a.style.overflow='hidden';a.style.textOverflow='ellipsis';a.style.whiteSpace='nowrap';
           const s=document.createElement('span');s.className='mute';s.textContent=fmt(f.size);r.append(a,s);box.append(r)}}
