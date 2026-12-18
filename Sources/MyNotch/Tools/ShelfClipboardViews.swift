@@ -267,6 +267,7 @@ struct ClipboardView: View {
                 let c = clip.writeToPasteboard(selectedItems)
                 PeekCenter.shared.post(Peek(symbol: "doc.on.clipboard.fill", tint: .accentColor, title: "Copied \(c) item\(c == 1 ? "" : "s")", duration: 1.6, short: "Copied"))
             }
+            PillButton(title: "To phone", symbol: "iphone") { clip.sendToPhone(selectedItems); selection = [] }
             PillButton(title: "Paste \(n) into \(target)", symbol: "arrow.down.doc.fill", prominent: true) {
                 let items = selectedItems
                 selection = []
@@ -279,13 +280,7 @@ struct ClipboardView: View {
         .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Color.white.opacity(0.1)))
     }
 
-    private var dragURLs: [URL] {
-        selectedItems.flatMap { item -> [URL] in
-            if item.kind == .image { return clip.exportedImageURL(for: item).map { [$0] } ?? [] }
-            if item.kind == .file { return (item.files ?? []).map { URL(fileURLWithPath: $0) } }
-            return []
-        }
-    }
+    private var dragURLs: [URL] { clip.fileURLs(selectedItems) }
 
     private func tap(_ item: ClipItem) {
         if !selection.isEmpty || NSEvent.modifierFlags.contains(.command) || NSEvent.modifierFlags.contains(.shift) {
@@ -395,6 +390,7 @@ private struct ClipTile: View {
             Button("Copy") { clip.copy(item) }
             Button("Paste into \(NSWorkspace.shared.frontmostApplication?.localizedName ?? "app")") { Paster.paste([item]) }
             Button("Preview") { onPreview() }
+            Button("Send to phone") { clip.sendToPhone([item]) }
             if item.kind == .image || item.kind == .file {
                 Button("Convert…") {
                     if let u = item.kind == .image ? clip.imageURL(for: item) : item.files.flatMap({ $0.first }).map({ URL(fileURLWithPath: $0) }) {
@@ -506,6 +502,7 @@ private struct ClipRow: View {
             Button("Copy") { clip.copy(item) }
             Button("Paste into \(NSWorkspace.shared.frontmostApplication?.localizedName ?? "app")") { Paster.paste([item]) }
             Button("Preview", action: onPreview)
+            Button("Send to phone") { clip.sendToPhone([item]) }
             if item.kind == .link, let s = item.text, let url = URL(string: s.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 Button("Open Link") { NSWorkspace.shared.open(url) }
             }

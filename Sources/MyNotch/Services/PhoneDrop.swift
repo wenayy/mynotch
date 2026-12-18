@@ -20,7 +20,13 @@ final class PhoneDrop {
     private(set) var lastSeen: Date?           // last time the phone page talked to us
 
     /// Files the user chose to send to the phone; the phone page lists them for download.
-    struct Outgoing: Identifiable, Equatable { let id: String; let url: URL; var name: String { url.lastPathComponent } }
+    /// Something waiting on the phone page: a file to download, or text to copy.
+    struct Outgoing: Identifiable, Equatable {
+        let id: String
+        var url: URL? = nil
+        var text: String? = nil
+        var name: String { url?.lastPathComponent ?? String((text ?? "").prefix(80)) }
+    }
     private(set) var outbox: [Outgoing] = [] { didSet { let o = outbox; lock.withLock { outboxSnapshot = o } } }
     @ObservationIgnored private let lock = NSLock()
     @ObservationIgnored private var outboxSnapshot: [Outgoing] = []
@@ -165,22 +171,33 @@ final class PhoneDrop {
 
     // MARK: Mac → phone
 
-    func send(_ urls: [URL]) {
-        let fresh = urls.filter { u in u.isFileURL && !outbox.contains { $0.url == u } }
-            .map { Outgoing(id: UUID().uuidString.prefix(12).lowercased(), url: $0) }
-        guard !fresh.isEmpty else { return }
+    /// Files download on the phone page; texts show there with a Copy button.
+    func send(_ urls: [URL], texts: [String] = []) {
+        let newID = { String(UUID().uuidString.prefix(12).lowercased()) }
+        let tooLong = texts.contains { $0.utf8.count > PhoneDrop.maxTextBytes }
+        var fresh = urls.filter { u in u.isFileURL && !outbox.contains { $0.url == u } }.map { Outgoing(id: newID(), url: $0) }
+        var seenTexts = Set(outbox.compactMap(\.text))
+        for t in texts where !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && t.utf8.count <= PhoneDrop.maxTextBytes && seenTexts.insert(t).inserted {
+            fresh.append(Outgoing(id: newID(), text: t))
+        }
+        guard !fresh.isEmpty else {
+            if tooLong { PeekCenter.shared.post(Peek(symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Text too long for the phone page",
+                                                     subtitle: "1 MB max", tool: .clipboard, duration: 3, short: "Too long")) }
+            return
+        }
         outbox.append(contentsOf: fresh)
         if !running { start() }
         PeekCenter.shared.post(Peek(symbol: "arrow.up.forward.app.fill", tint: .accentColor,
-                                    title: fresh.count == 1 ? "Ready on your phone" : "\(fresh.count) files ready on your phone",
-                                    subtitle: "Open the MyNotch page on your phone to download", tool: .shelf, duration: 3, short: "On phone"))
+                                    title: fresh.count == 1 ? "Ready on your phone" : "\(fresh.count) items ready on your phone",
+                                    subtitle: "Open the MyNotch page on your phone", tool: .shelf, duration: 3, short: "On phone"))
     }
 
     func unsend(_ id: String) { outbox.removeAll { $0.id == id } }
     func clearOutbox() { outbox.removeAll() }
 
     fileprivate func outgoing() -> [Outgoing] {
-        lock.withLock { outboxSnapshot }.filter { FileManager.default.fileExists(atPath: $0.url.path) }
+        lock.withLock { outboxSnapshot }.filter { o in o.url.map { FileManager.default.fileExists(atPath: $0.path) } ?? true }
     }
 
     fileprivate func seen() { DispatchQueue.main.async { self.lastSeen = Date() } }
@@ -325,7 +342,8 @@ private final class Client {
                 return respond(200, d, type: "application/manifest+json")
             case "inbox":
                 let list = owner.outgoing().map { o -> [String: Any] in
-                    let size = (try? o.url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                    guard let url = o.url else { return ["id": o.id, "text": o.text ?? ""] }
+                    let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
                     return ["id": o.id, "name": o.name, "size": size]
                 }
                 let d = (try? JSONSerialization.data(withJSONObject: list)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
@@ -333,8 +351,8 @@ private final class Client {
             case "clipboard":
                 return respond(200, owner.macClipboard())
             case "get":
-                guard path.count >= 4, let o = owner.outgoing().first(where: { $0.id == path[3] }) else { return respond(404, "Not found") }
-                return respondFile(o.url)
+                guard path.count >= 4, let url = owner.outgoing().first(where: { $0.id == path[3] })?.url else { return respond(404, "Not found") }
+                return respondFile(url)
             default: return respond(404, "Not found")
             }
         }
@@ -479,7 +497,7 @@ private enum PhonePage {
     <div id="tip" class="card mute" style="font-size:14px;display:none">Tip: add this page to your Home Screen (Share → Add to Home Screen, or ⋮ → Add to Home screen). Next time just tap it — no scanning.
     <a href="#" id="tipx" style="color:#0a84ff;margin-left:6px">Got it</a></div>
     <div id="off" class="card err" style="display:none;font-size:14px">Can't reach your Mac. Is it awake, on the same Wi-Fi, with From phone turned on?</div>
-    <div class="card"><b>From your Mac</b><div id="inbox" class="mute" style="font-size:14px;margin-top:8px">Nothing yet — on the Mac, right-click a Shelf item → Send to phone.</div>
+    <div class="card"><b>From your Mac</b><div id="inbox" class="mute" style="font-size:14px;margin-top:8px">Nothing yet — on the Mac, right-click a Shelf or Clipboard item → Send to phone.</div>
     <button class="alt" id="gc" style="margin-top:12px">Get Mac clipboard</button></div>
     <h2 style="font-size:20px;margin:22px 0 10px">Send to Mac</h2>
     <div class="card"><label class="btn" for="f">Choose photos or files</label>
@@ -489,6 +507,10 @@ private enum PhonePage {
     <script>
     const base=location.pathname.replace(/\\/$/,'');
     const list=document.getElementById('list');
+    const empty='Nothing yet — on the Mac, right-click a Shelf or Clipboard item → Send to phone.';
+    // http page: no async clipboard API, so copy via a selected textarea (fills the text box as a fallback).
+    function copyText(t){const ta=document.getElementById('t');ta.value=t;ta.focus();ta.select();
+      try{if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t);return true}return document.execCommand('copy')}catch(_){return false}}
     function row(name){const r=document.createElement('div');r.className='row';
       const a=document.createElement('span');a.textContent=name;const b=document.createElement('span');b.className='mute';b.textContent='Waiting';
       r.append(a,b);list.prepend(r);return b}
@@ -510,8 +532,12 @@ private enum PhonePage {
     async function poll(){if(document.visibilityState!=='visible')return;
       try{const r=await fetch(base+'/inbox',{cache:'no-store'});const l=await r.json();document.getElementById('off').style.display='none';
         const k=JSON.stringify(l);if(k===last)return;last=k;const box=document.getElementById('inbox');
-        if(!l.length){box.className='mute';box.textContent='Nothing yet — on the Mac, right-click a Shelf item → Send to phone.';return}
+        if(!l.length){box.className='mute';box.textContent=empty;return}
         box.className='';box.textContent='';for(const f of l){const r=document.createElement('div');r.className='row';
+          if(f.text!==undefined){const a=document.createElement('span');a.textContent=f.text.replace(/\\s+/g,' ');
+            const c=document.createElement('a');c.href='#';c.textContent='Copy';c.style.color='#0a84ff';c.style.flexShrink='0';
+            c.onclick=e=>{e.preventDefault();c.textContent=copyText(f.text)?'Copied ✓':'Selected — tap Copy';setTimeout(()=>c.textContent='Copy',2500)};
+            r.append(a,c);box.append(r);continue}
           const a=document.createElement('a');a.href=base+'/get/'+f.id;a.download=f.name;a.textContent=f.name;a.style.color='#0a84ff';
           a.style.overflow='hidden';a.style.textOverflow='ellipsis';a.style.whiteSpace='nowrap';
           const s=document.createElement('span');s.className='mute';s.textContent=fmt(f.size);r.append(a,s);box.append(r)}}

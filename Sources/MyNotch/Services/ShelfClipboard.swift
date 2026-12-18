@@ -339,11 +339,7 @@ final class ClipboardService {
             ownChangeCount = pb.changeCount
             return list.count
         }
-        var urls: [URL] = []
-        for item in visual {
-            if item.kind == .image, let u = exportedImageURL(for: item) { urls.append(u) }
-            else if let files = item.files { urls.append(contentsOf: files.map { URL(fileURLWithPath: $0) }) }
-        }
+        let urls = fileURLs(visual)
         if forTerminal {
             let escaped = urls.map { $0.path.replacingOccurrences(of: " ", with: "\\ ") }
             let texts = list.filter { $0.kind != .image && $0.kind != .file }.compactMap(\.text)
@@ -359,6 +355,19 @@ final class ClipboardService {
         pb.writeObjects(urls as [NSURL])
         ownChangeCount = pb.changeCount
         return urls.count
+    }
+
+    /// Image items as their exported PNG, file items as their files; text kinds contribute nothing.
+    func fileURLs(_ list: [ClipItem]) -> [URL] {
+        list.flatMap { item -> [URL] in
+            if item.kind == .image { return exportedImageURL(for: item).map { [$0] } ?? [] }
+            if item.kind == .file { return (item.files ?? []).map { URL(fileURLWithPath: $0) } }
+            return []
+        }
+    }
+
+    func sendToPhone(_ list: [ClipItem]) {
+        PhoneDrop.shared.send(fileURLs(list), texts: list.filter { $0.kind != .image && $0.kind != .file }.compactMap(\.text))
     }
 
     func togglePin(_ item: ClipItem) {
