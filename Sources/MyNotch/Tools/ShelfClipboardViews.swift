@@ -578,8 +578,8 @@ private struct PhoneDropPanel: View {
                      ? "iPhone or Android — opens a page in the browser, no app needed. Photos and files land here on the Shelf; text goes to your clipboard. Phone and Mac must be on the same Wi-Fi."
                      : "Turns on a private upload page for your Mac on this Wi-Fi network. Only someone with the QR code's secret link can send.")
                     .font(.system(size: 10.5)).foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true)
-                if let ip = drop.ipURL, drop.running {
-                    Text("Android page won't load? Use Copy IP link (\(ip.host ?? "")); it stops working when the Mac's IP changes")
+                if let url = drop.url, drop.running {
+                    Text("Not opening? Type \(url.host ?? ""):\(drop.port) — or tap Copy link")
                         .font(.system(size: 9.5)).foregroundStyle(Theme.tertiary)
                 }
                 if drop.running {
@@ -600,12 +600,6 @@ private struct PhoneDropPanel: View {
                         PillButton(title: "Copy link", symbol: "link") {
                             let pb = NSPasteboard.general; pb.clearContents()
                             pb.setString(drop.url?.absoluteString ?? "", forType: .string)
-                        }
-                        if let ip = drop.ipURL {
-                            PillButton(title: "Copy IP link", symbol: "number") {
-                                let pb = NSPasteboard.general; pb.clearContents()
-                                pb.setString(ip.absoluteString, forType: .string)
-                            }
                         }
                         PillButton(title: "Turn off", symbol: "power") { drop.stop() }
                         if drop.receiving > 0 {

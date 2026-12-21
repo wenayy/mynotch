@@ -110,22 +110,11 @@ final class PhoneDrop {
 
     // MARK: Address + QR
 
-    /// The link in the QR code. Uses the Mac's Bonjour name (`name.local`), not its IP: the router
-    /// hands out a new IP every few hours or days, which killed Home Screen bookmarks saved with it.
+    /// The link in the QR code. Raw IP: Android Chrome can't resolve Bonjour `.local` names, and on
+    /// an Android hotspot nothing answers them at all. Port and token stay fixed; only the IP can change.
     var url: URL? {
-        guard running, port > 0, Self.lanIPv4() != nil, let host = Self.localHostName() ?? Self.lanIPv4() else { return nil }
-        return URL(string: "http://\(host):\(port)/d/\(token)")
-    }
-
-    /// Raw-IP form, for phones that can't resolve `.local` (some Android browsers). Breaks when the IP changes.
-    var ipURL: URL? {
         guard running, port > 0, let ip = Self.lanIPv4() else { return nil }
         return URL(string: "http://\(ip):\(port)/d/\(token)")
-    }
-
-    static func localHostName() -> String? {
-        guard let name = SCDynamicStoreCopyLocalHostName(nil) as String?, !name.isEmpty else { return nil }
-        return name + ".local"
     }
 
     static func lanIPv4() -> String? {
