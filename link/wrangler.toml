@@ -1,0 +1,7 @@
+name = "mynotch-link"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[[kv_namespaces]]
+binding = "LINKS"
+id = "df39f9b04e484bd59222ba8e91138c3b"

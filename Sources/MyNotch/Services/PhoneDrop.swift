@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 import CoreImage.CIFilterBuiltins
 import Network
 import SystemConfiguration
+import CryptoKit
 
 /// Drop from iPhone: a tiny HTTP server on the local network. The phone scans a QR code, opens
 /// an upload page in Safari (nothing to install) and sends photos, files or text. Files land on
@@ -41,6 +42,16 @@ final class PhoneDrop {
     @ObservationIgnored private var connections: [ObjectIdentifier: Client] = [:]   // touched on `queue` only
     @ObservationIgnored let token: String
 
+    /// Permanent phone link (see link/worker.js): the Worker keeps this Mac's current IP + port so a
+    /// Home Screen bookmark survives the address changing every time a phone hotspot restarts.
+    static let linkBase = "https://mynotch-link.cachetray-vinay.workers.dev"
+    @ObservationIgnored private let linkKey: String       // secret that lets only this Mac update its address
+    @ObservationIgnored let linkID: String                 // public: first 32 hex of sha256(linkKey)
+    private(set) var linkReady = UserDefaults.standard.bool(forKey: "phoneLinkReady")   // address reported at least once
+    @ObservationIgnored private var published: (ip: String, port: UInt16, at: Date)?
+    @ObservationIgnored private var publishing = false
+    @ObservationIgnored private var linkTimer: Timer?
+
     private init() {
         let d = UserDefaults.standard
         if let t = d.string(forKey: "phoneDropToken"), t.count >= 20 { token = t } else {
@@ -50,6 +61,13 @@ final class PhoneDrop {
                 .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
             d.set(token, forKey: "phoneDropToken")
         }
+        if let k = d.string(forKey: "phoneLinkKey"), k.count >= 32 { linkKey = k } else {
+            var bytes = [UInt8](repeating: 0, count: 24)
+            _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+            linkKey = bytes.map { String(format: "%02x", $0) }.joined()
+            d.set(linkKey, forKey: "phoneLinkKey")
+        }
+        linkID = SHA256.hash(data: Data(linkKey.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
         if d.bool(forKey: "phoneDropEnabled") { start() }
     }
 
@@ -78,6 +96,7 @@ final class PhoneDrop {
                 case .ready:
                     self.port = l.port?.rawValue ?? 0
                     self.running = true
+                    self.startLinkTimer()
                 case .failed(let err):
                     l.cancel()
                     self.listener = nil
@@ -102,6 +121,7 @@ final class PhoneDrop {
         listener?.cancel()
         listener = nil
         running = false
+        linkTimer?.invalidate(); linkTimer = nil
         queue.async { [weak self] in
             self?.connections.values.forEach { $0.close() }
             self?.connections.removeAll()
@@ -110,11 +130,47 @@ final class PhoneDrop {
 
     // MARK: Address + QR
 
-    /// The link in the QR code. Raw IP: Android Chrome can't resolve Bonjour `.local` names, and on
-    /// an Android hotspot nothing answers them at all. Port and token stay fixed; only the IP can change.
-    var url: URL? {
+    /// Direct page on the local network. Raw IP: Android Chrome can't resolve Bonjour `.local` names,
+    /// and on an Android hotspot nothing answers them. Dies when the IP changes.
+    var lanURL: URL? {
         guard running, port > 0, let ip = Self.lanIPv4() else { return nil }
         return URL(string: "http://\(ip):\(port)/d/\(token)")
+    }
+
+    /// The link in the QR code: the permanent one once the Worker knows our address, else the direct one.
+    /// The token rides in the #fragment, which browsers never send to the Worker.
+    var url: URL? {
+        guard let lan = lanURL else { return nil }
+        return linkReady ? URL(string: "\(Self.linkBase)/m/\(linkID)#\(token)") : lan
+    }
+
+    private func startLinkTimer() {
+        linkTimer?.invalidate()
+        published = nil
+        publishLink()
+        // Cheap local check; it only goes online when the address changed or every 30 minutes.
+        linkTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in self?.publishLink() }
+    }
+
+    private func publishLink() {
+        guard running, port > 0, !publishing, let ip = Self.lanIPv4() else { return }
+        if let p = published, p.ip == ip, p.port == port, Date().timeIntervalSince(p.at) < 30 * 60 { return }
+        let port = self.port
+        var req = URLRequest(url: URL(string: Self.linkBase + "/set")!, timeoutInterval: 10)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["key": linkKey, "ip": ip, "port": Int(port)])
+        publishing = true
+        URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.publishing = false
+                guard ok else { return }   // no internet yet: the timer tries again
+                self.published = (ip, port, Date())
+                if !self.linkReady { self.linkReady = true; UserDefaults.standard.set(true, forKey: "phoneLinkReady") }
+            }
+        }.resume()
     }
 
     static func lanIPv4() -> String? {
@@ -474,7 +530,7 @@ private enum PhonePage {
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
     <meta name="apple-mobile-web-app-capable" content="yes"><meta name="theme-color" content="#000">
     <title>MyNotch</title><meta name="apple-mobile-web-app-title" content="MyNotch"><meta name="apple-mobile-web-app-status-bar-style" content="black">
-    <script>{const b=location.pathname.replace(/\\/$/,'');document.write('<link rel="manifest" href="'+b+'/manifest.json"><link rel="apple-touch-icon" href="'+b+'/icon-180.png"><link rel="icon" type="image/png" href="'+b+'/icon-192.png">')}</script>
+    <script>{const b=location.pathname.replace(/\\/$/,'');document.write('<link rel="apple-touch-icon" href="'+b+'/icon-180.png"><link rel="icon" type="image/png" href="'+b+'/icon-192.png">')}</script>
     <style>
     :root{color-scheme:dark}*{box-sizing:border-box}
     body{margin:0;font:17px -apple-system,system-ui;background:#000;color:#f5f5f7;padding:max(24px,env(safe-area-inset-top)) 20px 40px}
@@ -498,7 +554,7 @@ private enum PhonePage {
     <div style="display:flex;align-items:center;gap:14px;margin:4px 0 22px"><img id="logo" width="56" height="56" style="border-radius:13px" alt="">
     <div><h1 style="margin:0">MyNotch</h1><p class="sub" style="margin:2px 0 0">Phone ⇄ Mac over your Wi-Fi</p></div></div>
     <script>document.getElementById('logo').src=location.pathname.replace(/\\/$/,'')+'/icon-180.png'</script>
-    <div id="tip" class="card mute" style="font-size:14px;display:none">Tip: add this page to your Home Screen (Share → Add to Home Screen, or ⋮ → Add to Home screen). Next time just tap it — no scanning.
+    <div id="tip" class="card mute" style="font-size:14px;display:none">Tip: don't save this page, its address changes. Scan the QR code in MyNotch and save the page that opens first: that link always works.
     <a href="#" id="tipx" style="color:#0a84ff;margin-left:6px">Got it</a></div>
     <div id="off" class="card err" style="display:none;font-size:14px">Can't reach your Mac. Is it awake, on the same Wi-Fi, with From phone turned on?</div>
     <div class="card"><b>From your Mac</b><div id="inbox" class="mute" style="font-size:14px;margin-top:8px">Nothing yet — on the Mac, right-click a Shelf or Clipboard item → Send to phone.</div>
@@ -564,7 +620,7 @@ private enum PhonePage {
         b.textContent=ok?'Copied to phone ✓':'Selected below — tap Copy';}catch(_){b.textContent='Mac unreachable'}
       setTimeout(()=>b.textContent='Get Mac clipboard',2500)};
     const standalone=window.matchMedia('(display-mode: standalone)').matches||navigator.standalone;
-    if(!standalone&&!localStorage.tipDone)document.getElementById('tip').style.display='block';
+    if(!standalone&&!localStorage.tipDone&&location.hash!=='#via-link')document.getElementById('tip').style.display='block';
     document.getElementById('tipx').onclick=e=>{e.preventDefault();localStorage.tipDone=1;document.getElementById('tip').style.display='none'};
     </script></body></html>
     """

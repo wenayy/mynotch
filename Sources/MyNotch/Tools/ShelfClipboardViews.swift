@@ -578,13 +578,9 @@ private struct PhoneDropPanel: View {
                      ? "iPhone or Android — opens a page in the browser, no app needed. Photos and files land here on the Shelf; text goes to your clipboard. Phone and Mac must be on the same Wi-Fi."
                      : "Turns on a private upload page for your Mac on this Wi-Fi network. Only someone with the QR code's secret link can send.")
                     .font(.system(size: 10.5)).foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true)
-                if let url = drop.url, drop.running {
-                    Text("Not opening? Type \(url.host ?? ""):\(drop.port) — or tap Copy link")
-                        .font(.system(size: 9.5)).foregroundStyle(Theme.tertiary)
-                }
                 if drop.running {
                     Text(drop.lastSeen != nil ? "Already scanned? Just open the saved MyNotch page on your phone — same link every time."
-                                              : "Scan once, then add the page to your phone's Home Screen — no scanning next time.")
+                                              : "Scan once, then add the first page that opens to your phone's Home Screen — no scanning next time.")
                         .font(.system(size: 9.5)).foregroundStyle(Theme.tertiary)
                 }
                 if !drop.outbox.isEmpty {
