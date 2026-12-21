@@ -78,11 +78,18 @@ final class PhoneDrop {
                 case .ready:
                     self.port = l.port?.rawValue ?? 0
                     self.running = true
-                case .failed, .waiting:
+                case .failed(let err):
                     l.cancel()
                     self.listener = nil
-                    self.listen(at: index + 1)
-                default: break
+                    self.running = false
+                    // Only a taken port moves us on; anything else (sleep, Wi-Fi drop) retries the
+                    // same port, or the saved phone link would point at a port we no longer use.
+                    if case .posix(.EADDRINUSE) = err { return self.listen(at: index + 1) }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                        guard let self, self.listener == nil, UserDefaults.standard.bool(forKey: "phoneDropEnabled") else { return }
+                        self.listen(at: index)
+                    }
+                default: break   // .waiting (no network yet) recovers by itself once Wi-Fi is back
                 }
             }
         }
@@ -103,16 +110,17 @@ final class PhoneDrop {
 
     // MARK: Address + QR
 
+    /// The link in the QR code. Uses the Mac's Bonjour name (`name.local`), not its IP: the router
+    /// hands out a new IP every few hours or days, which killed Home Screen bookmarks saved with it.
     var url: URL? {
-        // Raw IP first: Android browsers often can't resolve Bonjour `.local` names; iPhones handle both.
-        guard running, port > 0, let host = Self.lanIPv4() ?? Self.localHostName() else { return nil }
+        guard running, port > 0, Self.lanIPv4() != nil, let host = Self.localHostName() ?? Self.lanIPv4() else { return nil }
         return URL(string: "http://\(host):\(port)/d/\(token)")
     }
 
-    /// Bonjour name form — survives the Mac's IP changing, for phones that support `.local`.
-    var bonjourURL: URL? {
-        guard running, port > 0, let h = Self.localHostName() else { return nil }
-        return URL(string: "http://\(h):\(port)/d/\(token)")
+    /// Raw-IP form, for phones that can't resolve `.local` (some Android browsers). Breaks when the IP changes.
+    var ipURL: URL? {
+        guard running, port > 0, let ip = Self.lanIPv4() else { return nil }
+        return URL(string: "http://\(ip):\(port)/d/\(token)")
     }
 
     static func localHostName() -> String? {
