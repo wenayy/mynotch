@@ -174,6 +174,8 @@ final class MouseMonitor {
     var handler: ((MouseKind, CGPoint) -> Void)?
     private var monitors: [Any] = []
     private(set) var contentDragActive = false
+    /// Someone is reading: nothing should scroll by itself.
+    private(set) static var lastScroll = Date.distantPast
     private var dragChangeCount = 0
 
     func start() {
@@ -210,6 +212,7 @@ final class MouseMonitor {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.contentDragActive = false }
             }
         case .scrollWheel:
+            Self.lastScroll = Date()
             handler?(.scroll(dy: e.scrollingDeltaY, inverted: e.isDirectionInvertedFromDevice), p)
         default: break
         }

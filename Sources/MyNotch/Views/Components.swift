@@ -1,4 +1,5 @@
 import SwiftUI
+import WebKit
 import AppKit
 
 enum Theme {
@@ -125,6 +126,58 @@ struct LinearMeter: View {
     }
 }
 
+/// The pointer over the notch. MyNotch is never the active app, and macOS ignores the pointer of apps that
+/// aren't: the text cursor you had, in the app below or in a text box here, stayed on top of every button.
+enum Pointer {
+    private static var hands = Set<UUID>()
+
+    /// The window server's own switch for this. Without it, everything still works, only the pointer doesn't change.
+    static func allow() {
+        typealias Main = @convention(c) () -> Int32
+        typealias Set = @convention(c) (Int32, Int32, CFString, CFTypeRef) -> Int32
+        let all = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let m = dlsym(all, "CGSMainConnectionID"), let s = dlsym(all, "CGSSetConnectionProperty") else { return }
+        let id = unsafeBitCast(m, to: Main.self)()
+        _ = unsafeBitCast(s, to: Set.self)(id, id, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    }
+
+    static func hover(_ id: UUID, _ on: Bool) {
+        guard on ? hands.insert(id).inserted : hands.remove(id) != nil else { return }
+        current.set()
+    }
+    static var current: NSCursor { hands.isEmpty ? .arrow : .pointingHand }
+
+    /// After each move over the open notch. Text and web pages look after their own.
+    static func moved(in window: NSWindow?) {
+        guard let window, let content = window.contentView else { return }
+        var v = content.hitTest(window.convertPoint(fromScreen: NSEvent.mouseLocation))
+        while let x = v { if x is NSText || x is NSTextField || x is WKWebView { return }; v = x.superview }
+        current.set()
+    }
+    static func left() { hands = []; NSCursor.arrow.set() }
+}
+
+private struct Clickable: ViewModifier {
+    @State private var id = UUID()
+    @Environment(\.isEnabled) private var enabled
+    func body(content: Content) -> some View {
+        content.onHover { Pointer.hover(id, $0 && enabled) }.onDisappear { Pointer.hover(id, false) }
+            .onChange(of: enabled) { _, on in if !on { Pointer.hover(id, false) } }
+    }
+}
+extension View { /// The hand, as on every button in the notch.
+    func clickable() -> some View { modifier(Clickable()) } }
+
+/// Every plain button in the notch: hand pointer, and it answers the moment you press.
+struct TapStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(!enabled ? 0.4 : configuration.isPressed ? 0.6 : 1)
+            .animation(.easeOut(duration: configuration.isPressed ? 0 : 0.18), value: configuration.isPressed).clickable()
+    }
+}
+extension ButtonStyle where Self == TapStyle { static var tap: TapStyle { TapStyle() } }
+
 struct IconButton: View {
     var symbol: String
     var size: CGFloat = 13
@@ -144,7 +197,7 @@ struct IconButton: View {
                     .fill(active ? (tint ?? Theme.accent).opacity(0.18) : (hover ? Color.white.opacity(0.1) : .clear)))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.tap)
         .help(help)
         .onHover { hover = $0 }
         .animation(.easeOut(duration: 0.12), value: hover)
@@ -169,9 +222,11 @@ struct PillButton: View {
             .padding(.vertical, 5)
             .foregroundStyle(prominent ? .black : .white)
             .background(Capsule().fill(prominent ? (tint ?? Theme.accent) : Color.white.opacity(hover ? 0.16 : 0.09)))
-            .contentShape(Capsule())
+            .brightness(prominent && hover ? 0.06 : 0)
+            .padding(4).contentShape(Rectangle()).padding(-4)       // a near miss still counts
+            .animation(.easeOut(duration: 0.12), value: hover)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.tap)
         .onHover { hover = $0 }
     }
 }

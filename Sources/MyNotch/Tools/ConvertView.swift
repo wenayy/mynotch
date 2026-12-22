@@ -41,7 +41,7 @@ struct ConvertView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(emptyHover ? 0.05 : 0)))
                     .contentShape(Rectangle())
-                    .onHover { emptyHover = $0; if $0 { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+                    .onHover { emptyHover = $0 }.clickable()
                     .onTapGesture { c.choose() }
                 } else {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -119,7 +119,7 @@ struct ConvertView: View {
                                 .frame(maxWidth: .infinity).padding(.vertical, 5)
                                 .foregroundStyle(c.format == f ? .black : .white)
                                 .background(RoundedRectangle(cornerRadius: 7).fill(c.format == f ? Theme.accent : Color.white.opacity(0.08)))
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(.tap)
                     }
                 }
                 if c.format == .pdf {
@@ -159,7 +159,7 @@ struct ConvertView: View {
                     .foregroundStyle(.black)
                     .background(RoundedRectangle(cornerRadius: 10).fill(c.inputs.isEmpty ? Color.white.opacity(0.25) : Theme.accent))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.tap)
                 .disabled(c.inputs.isEmpty || c.working)
             }
         }
@@ -190,7 +190,7 @@ private struct InputTile: View {
                 if hover {
                     Button { ConverterStore.shared.remove(url) } label: {
                         Image(systemName: "xmark.circle.fill").font(.system(size: 13)).foregroundStyle(.white, Color(white: 0.25))
-                    }.buttonStyle(.plain).offset(x: 5, y: -5)
+                    }.buttonStyle(.tap).offset(x: 5, y: -5)
                 }
             }
             Text(url.lastPathComponent).font(.system(size: 9.5)).lineLimit(1).frame(width: 112).foregroundStyle(Theme.secondary)

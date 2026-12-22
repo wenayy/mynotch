@@ -135,7 +135,7 @@ struct LinksView: View {
                             .foregroundStyle(engine == e.name ? .black : .white)
                             .background(Capsule().fill(engine == e.name ? Theme.accent : Color.white.opacity(0.08)))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.tap)
                 }
             }
             SectionLabel(text: "Bookmarks", trailing: "Right-click to remove")
@@ -152,14 +152,14 @@ struct LinksView: View {
                             .padding(.horizontal, 10).padding(.vertical, 6)
                             .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.07)))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.tap)
                         .contextMenu { Button("Remove", role: .destructive) { settings.bookmarks.removeAll { $0.id == b.id } } }
                     }
                     Button(action: addBookmark) {
                         Image(systemName: "plus").font(.system(size: 11, weight: .bold)).frame(width: 28, height: 26)
                             .background(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.white.opacity(0.2), style: StrokeStyle(lineWidth: 1, dash: [3, 3])))
                     }
-                    .buttonStyle(.plain).help("Bookmark the URL typed above")
+                    .buttonStyle(.tap).help("Bookmark the URL typed above")
                 }
             }
             Spacer(minLength: 0)
@@ -313,7 +313,7 @@ struct UnitsView: View {
                             .padding(.horizontal, 9).padding(.vertical, 4)
                             .foregroundStyle(category == c ? .black : .white)
                             .background(Capsule().fill(category == c ? Theme.accent : Color.white.opacity(0.08)))
-                    }.buttonStyle(.plain)
+                    }.buttonStyle(.tap)
                 }
             }
             HStack(spacing: 12) {
@@ -327,7 +327,7 @@ struct UnitsView: View {
                 Button { swap(&from, &to) } label: {
                     Image(systemName: "arrow.left.arrow.right").font(.system(size: 14, weight: .bold))
                         .frame(width: 34, height: 34).background(Circle().fill(Color.white.opacity(0.1)))
-                }.buttonStyle(.plain)
+                }.buttonStyle(.tap)
                 VStack(alignment: .leading, spacing: 6) {
                     Text(result).font(.rounded(26, .semibold)).foregroundStyle(Theme.accent).lineLimit(1).minimumScaleFactor(0.5)
                         .padding(.horizontal, 12).padding(.vertical, 6)
@@ -384,7 +384,7 @@ private struct SoundTile: View {
                     .frame(width: 34, height: 34)
                     .background(Circle().fill(on ? Theme.accent : Color.white.opacity(0.1)))
                     .symbolEffect(.variableColor.iterative, isActive: on)
-            }.buttonStyle(.plain)
+            }.buttonStyle(.tap)
             VStack(alignment: .leading, spacing: 4) {
                 Text(sound.title).font(.system(size: 11.5, weight: .semibold))
                 Slider(value: Binding(get: { v }, set: { engine.setVolume($0, for: sound) }), in: 0...1).controlSize(.mini)

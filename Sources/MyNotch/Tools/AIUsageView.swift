@@ -33,7 +33,7 @@ struct AIUsageView: View {
                         .background(Capsule().fill(page == p ? Color.white.opacity(0.13) : .clear))
                         .contentShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.tap)
                 }
                 Spacer()
                 if ai.claude.limitsLoading || ai.codex.limitsLoading {

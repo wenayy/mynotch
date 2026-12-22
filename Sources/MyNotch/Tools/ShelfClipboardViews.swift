@@ -87,7 +87,7 @@ private struct ShelfTile: View {
                     Button { ShelfStore.shared.remove(item) } label: {
                         Image(systemName: "xmark.circle.fill").font(.system(size: 14)).foregroundStyle(.white, Color(white: 0.25))
                     }
-                    .buttonStyle(.plain).offset(x: 6, y: -6)
+                    .buttonStyle(.tap).offset(x: 6, y: -6)
                 }
             }
             Text(item.name).font(.system(size: 9.5, weight: .medium)).lineLimit(2).multilineTextAlignment(.center)
@@ -242,7 +242,7 @@ struct ClipboardView: View {
                         .padding(.horizontal, 8).padding(.vertical, 4)
                         .foregroundStyle(filter == f ? .black : .white)
                         .background(Capsule().fill(filter == f ? Theme.accent : Color.white.opacity(0.08)))
-                }.buttonStyle(.plain)
+                }.buttonStyle(.tap)
             }
             Spacer(minLength: 0)
             IconButton(symbol: grid ? "list.bullet" : "square.grid.2x2", size: 10, help: grid ? "List view" : "Grid view") {
@@ -263,7 +263,7 @@ struct ClipboardView: View {
         let n = selection.count
         return HStack(spacing: 8) {
             Text("\(n) selected").font(.system(size: 11.5, weight: .bold))
-            Button("Select all") { selection = filtered.map(\.id) }.buttonStyle(.plain).font(.system(size: 10.5)).foregroundStyle(Theme.secondary)
+            Button("Select all") { selection = filtered.map(\.id) }.buttonStyle(.tap).font(.system(size: 10.5)).foregroundStyle(Theme.secondary)
             Spacer(minLength: 4)
             PillButton(title: "Preview", symbol: "eye") { PreviewCenter.shared.show(selectedItems.map(previewItem)) }
             PillButton(title: "Copy", symbol: "doc.on.doc") {
@@ -350,7 +350,7 @@ private struct ClipTile: View {
                             }
                         }
                     }
-                    .buttonStyle(.plain).padding(6).help("Select (⌘-click works too)")
+                    .buttonStyle(.tap).padding(6).help("Select (⌘-click works too)")
                 }
                 if hover {
                     HStack(spacing: 4) {
@@ -444,7 +444,7 @@ private struct ClipTile: View {
         Button(action: action) {
             Image(systemName: symbol).font(.system(size: 9.5, weight: .bold))
                 .frame(width: 22, height: 22).background(Circle().fill(Color.black.opacity(0.6)))
-        }.buttonStyle(.plain)
+        }.buttonStyle(.tap)
     }
 }
 
@@ -464,7 +464,7 @@ private struct ClipRow: View {
                 Button(action: onToggle) {
                     Image(systemName: selected ? "checkmark.circle.fill" : "circle").font(.system(size: 14))
                         .foregroundStyle(selected ? Theme.accent : Theme.tertiary)
-                }.buttonStyle(.plain)
+                }.buttonStyle(.tap)
             }
             leading.frame(width: 30, height: 30)
             VStack(alignment: .leading, spacing: 1) {

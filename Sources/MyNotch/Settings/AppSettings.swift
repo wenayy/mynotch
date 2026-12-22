@@ -344,6 +344,7 @@ final class AppSettings {
     var liveCharging: Bool = AppSettings.get("liveCharging", true) { didSet { d.set(liveCharging, forKey: "liveCharging") } }
     var alwaysShowUsage: Bool = AppSettings.get("alwaysShowUsage", false) { didSet { d.set(alwaysShowUsage, forKey: "alwaysShowUsage") } }
     var exclusivePlayback: Bool = AppSettings.get("exclusivePlayback", true) { didSet { d.set(exclusivePlayback, forKey: "exclusivePlayback") } }
+    var showLyrics: Bool = AppSettings.get("showLyrics", true) { didSet { d.set(showLyrics, forKey: "showLyrics") } }
     var peekSongChanges: Bool = AppSettings.get("peekSongChanges", true) { didSet { d.set(peekSongChanges, forKey: "peekSongChanges") } }
     var hudMode: HUDMode = AppSettings.getEnum("hudMode", .off) { didSet { d.set(hudMode.rawValue, forKey: "hudMode"); HUDService.shared.apply(hudMode) } }
 
