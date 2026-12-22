@@ -272,6 +272,16 @@ final class AppSettings {
     var lastTool: ToolKind = AppSettings.getEnum("lastTool", .home) { didSet { d.set(lastTool.rawValue, forKey: "lastTool") } }
     var playSounds: Bool = AppSettings.get("playSounds", true) { didSet { d.set(playSounds, forKey: "playSounds") } }
 
+    // Phone (also shown and changed in the Android app)
+    var phoneCalls: Bool = AppSettings.get("phoneCalls", true) { didSet { d.set(phoneCalls, forKey: "phoneCalls"); PhoneLink.shared.settingsChanged() } }
+    var callSound: Bool = AppSettings.get("callSound", true) { didSet { d.set(callSound, forKey: "callSound"); PhoneLink.shared.settingsChanged() } }
+    var callTone: String = AppSettings.get("callTone", "Opening") { didSet { d.set(callTone, forKey: "callTone"); PhoneLink.shared.settingsChanged() } }
+    var callVolume: Double = AppSettings.get("callVolume", 0.5) { didSet { d.set(callVolume, forKey: "callVolume"); PhoneLink.shared.settingsChanged() } }
+    var callPauseMusic: Bool = AppSettings.get("callPauseMusic", true) { didSet { d.set(callPauseMusic, forKey: "callPauseMusic"); PhoneLink.shared.settingsChanged() } }
+    var phoneBattery: Bool = AppSettings.get("phoneBattery", true) { didSet { d.set(phoneBattery, forKey: "phoneBattery"); PhoneLink.shared.settingsChanged() } }
+    var phoneAutoClip: Bool = AppSettings.get("phoneAutoClip", false) { didSet { d.set(phoneAutoClip, forKey: "phoneAutoClip"); PhoneLink.shared.settingsChanged() } }
+    var declineTexts: [String] = AppSettings.getJSON("declineTexts", ["Can't talk now, I'll call you back.", "In a meeting. Can you text me?", "I'll call you in 10 minutes."]) { didSet { setJSON(declineTexts, "declineTexts") } }
+
     // Appearance
     var theme: NotchTheme = AppSettings.getEnum("theme", .midnight) { didSet { d.set(theme.rawValue, forKey: "theme") } }
     var accent: AccentChoice = AppSettings.getEnum("accent", .coral) { didSet { d.set(accent.rawValue, forKey: "accent") } }

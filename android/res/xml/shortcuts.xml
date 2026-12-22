@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Long-press the app icon. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="send_photos" android:enabled="true" android:icon="@drawable/s_photo" android:shortcutShortLabel="@string/send_photos">
+        <intent android:action="com.vinay.mynotch.phone.PHOTOS" android:targetPackage="com.vinay.mynotch.phone" android:targetClass="com.vinay.mynotch.phone.MainActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="send_files" android:enabled="true" android:icon="@drawable/s_file" android:shortcutShortLabel="@string/send_files">
+        <intent android:action="com.vinay.mynotch.phone.FILES" android:targetPackage="com.vinay.mynotch.phone" android:targetClass="com.vinay.mynotch.phone.MainActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="send_clip" android:enabled="true" android:icon="@drawable/s_paste" android:shortcutShortLabel="@string/send_clip">
+        <intent android:action="com.vinay.mynotch.phone.CLIP" android:targetPackage="com.vinay.mynotch.phone" android:targetClass="com.vinay.mynotch.phone.ClipActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="ring_mac" android:enabled="true" android:icon="@drawable/s_find" android:shortcutShortLabel="@string/ring_mac">
+        <intent android:action="com.vinay.mynotch.phone.RING" android:targetPackage="com.vinay.mynotch.phone" android:targetClass="com.vinay.mynotch.phone.MainActivity" />
+    </shortcut>
+</shortcuts>

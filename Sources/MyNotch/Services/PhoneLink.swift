@@ -62,8 +62,18 @@ final class PhoneLink {
     private(set) var apps: [String: String] = PhoneLink.stored("phoneApps", [:])     // package → name, everything seen so far
     private(set) var rules: [String: Rule] = PhoneLink.stored("phoneRules", [:])
 
-    var alertsOn = UserDefaults.standard.object(forKey: "phoneAlerts") as? Bool ?? true { didSet { UserDefaults.standard.set(alertsOn, forKey: "phoneAlerts") } }
-    var showText = UserDefaults.standard.object(forKey: "phoneShowText") as? Bool ?? true { didSet { UserDefaults.standard.set(showText, forKey: "phoneShowText") } }
+    var alertsOn = UserDefaults.standard.object(forKey: "phoneAlerts") as? Bool ?? true { didSet { UserDefaults.standard.set(alertsOn, forKey: "phoneAlerts"); settingsChanged() } }
+    var showText = UserDefaults.standard.object(forKey: "phoneShowText") as? Bool ?? true { didSet { UserDefaults.standard.set(showText, forKey: "phoneShowText"); settingsChanged() } }
+    /// No message alerts until then. Calls still come through.
+    private(set) var pausedUntil = UserDefaults.standard.object(forKey: "phonePause") as? Date
+    var paused: Bool { pausedUntil.map { $0 > Date() } ?? false }
+
+    struct Contact: Identifiable, Equatable { var name: String; var number: String; var label: String; var id: String { name + number } }
+    private(set) var contacts: (query: String, list: [Contact]) = ("", [])
+    private(set) var canText = false               // SMS allowed in the phone app
+    private(set) var canSearch = false             // contacts allowed there
+    struct Outgoing: Equatable { enum State: Equatable { case sending, sent, failed(String) }; var id: String; var name: String; var state: State }
+    private(set) var texting: Outgoing?
 
     var isPaired: Bool { deviceName != nil }
 
@@ -83,6 +93,11 @@ final class PhoneLink {
     @ObservationIgnored private var lastCallAt = 0.0                               // phone clock, ms
     @ObservationIgnored private var askedIcons = Set<String>()
     @ObservationIgnored private var ringTimer: Timer?
+    @ObservationIgnored private var rung: String?                                  // the call that has already started ringing
+    @ObservationIgnored private var pausedMusic = false
+    @ObservationIgnored private var saidLow = false
+    @ObservationIgnored private var saidFull = false
+    @ObservationIgnored private var settingsWork: DispatchWorkItem?
     @ObservationIgnored private var findWork: DispatchWorkItem?
     @ObservationIgnored private let files = DispatchQueue(label: "mynotch.phoneicons", qos: .utility)
     @ObservationIgnored private var synced = false                                 // have we had a full snapshot since launch?
@@ -128,7 +143,7 @@ final class PhoneLink {
         PhoneDrop.shared.changeToken()
         deviceName = nil; battery = nil; lastContact = nil; connected = false; synced = false; owner = nil
         notes = []; commands = []; replies = [:]; sentReplies = [:]; lastCallAt = 0; askedIcons = []; apps = [:]; rules = [:]
-        setCall(nil); stopFinding()
+        setCall(nil); stopFinding(); canText = false; canSearch = false; texting = nil; contacts = ("", [])
         for k in ["phoneName", "phoneDevice", "phoneApps", "phoneRules"] { UserDefaults.standard.removeObject(forKey: k) }
         release([])
     }
@@ -162,6 +177,7 @@ final class PhoneLink {
         lastContact = now
         if let b = msg["bat"] as? Int { battery = min(100, max(0, b)) }
         charging = msg["chg"] as? Bool ?? false
+        checkBattery()
         if !connected { withAnimation { connected = true } }
         startWatchdog()
         saveIcons(msg["icons"] as? [String: String] ?? [:])
@@ -175,13 +191,15 @@ final class PhoneLink {
             withAnimation(.easeInOut(duration: 0.2)) { notes = list }
             if ms >= lastCallAt { apply(call: msg["call"] as? [String: Any]) }      // else a newer event already told us
             synced = true
+            let caps = msg["caps"] as? [String: Bool] ?? [:]
+            canText = caps["sms"] ?? false; canSearch = caps["contacts"] ?? false
             askForIcons(list.map(\.pkg))
             PhoneDrop.shared.resend()
             // Anything that arrived while the phone couldn't reach us still deserves its alert.
             if let last = previousContact {
                 for n in list.filter({ !known.contains($0.id) && $0.time > last && now.timeIntervalSince($0.time) < 600 }).prefix(3).reversed() { announce(n) }
             }
-            reply(seal(id, [["c": "off", "pkgs": rules.filter { $0.value == .off }.map(\.key)]]))
+            reply(seal(id, [["c": "off", "pkgs": rules.filter { $0.value == .off }.map(\.key)], settings]))
         case "poll":
             release([])
             let work = DispatchWorkItem { [weak self] in self?.release([]) }
@@ -270,7 +288,7 @@ final class PhoneLink {
     private func parse(_ o: [String: Any]) -> Note? {
         guard let key = o["key"] as? String, let pkg = o["pkg"] as? String, rules[pkg] != .off else { return nil }
         let app = o["app"] as? String ?? pkg
-        if apps[pkg] != app { apps[pkg] = app; store(apps, "phoneApps") }
+        if apps[pkg] != app { apps[pkg] = app; store(apps, "phoneApps"); settingsChanged() }
         let actions = (o["actions"] as? [[String: Any]] ?? []).compactMap { a -> Note.Action? in
             guard let i = a["i"] as? Int, let t = a["title"] as? String else { return nil }
             return .init(index: i, title: t, isReply: a["reply"] as? Bool ?? false)
@@ -299,6 +317,20 @@ final class PhoneLink {
             if let q = (e["q"] as? NSNumber)?.intValue, let r = sentReplies[q] { fail(reply: q, on: r.note) }
         case "ringstop":
             stopFinding()
+        case "set":
+            change(e)
+        case "contacts":
+            contacts = (e["query"] as? String ?? "", (e["list"] as? [[String: Any]] ?? []).compactMap {
+                guard let n = $0["number"] as? String, !n.isEmpty else { return nil }
+                return Contact(name: $0["name"] as? String ?? n, number: n, label: $0["label"] as? String ?? "")
+            })
+        case "sms":
+            texted(e["id"] as? String ?? "", e["ok"] as? Bool ?? false ? .sent : .failed(e["why"] as? String ?? "Your phone couldn't send it"))
+        case "findmac":
+            guard e["on"] as? Bool ?? true else { return Ringer.shared.found() }
+            Ringer.shared.find()
+            PeekCenter.shared.post(Peek(symbol: "laptopcomputer.and.iphone", tint: .accentColor, title: "Your phone is looking for this Mac", subtitle: "Move the mouse to stop the sound",
+                                        tool: .phone, duration: 30, lead: "Phone", short: "Found it?", tag: "find-mac"))
         case "gone":
             guard let key = e["key"] as? String else { return }
             withAnimation(.easeInOut(duration: 0.2)) { notes.removeAll { $0.id == key } }
@@ -312,7 +344,7 @@ final class PhoneLink {
 
     private func announce(_ n: Note) {
         let rule = rules[n.pkg] ?? .auto
-        guard alertsOn, rule == .alert || (rule == .auto && n.important) else { return }
+        guard alertsOn, !paused, rule == .alert || (rule == .auto && n.important) else { return }
         PeekCenter.shared.post(Peek(symbol: "bell.fill", image: icon(n.pkg), tint: .white, title: n.title,
                                     subtitle: showText && !n.text.isEmpty ? n.text.replacingOccurrences(of: "\n", with: " ") : n.app,
                                     tool: .phone, duration: 6, sound: NSSound.Name("Pop"), lead: n.title,
@@ -320,7 +352,7 @@ final class PhoneLink {
     }
 
     private func apply(call o: [String: Any]?) {
-        guard let o, let id = o["id"] as? String, let state = o["state"] as? String, state != "ended" else { return setCall(nil) }
+        guard AppSettings.shared.phoneCalls, let o, let id = o["id"] as? String, let state = o["state"] as? String, state != "ended" else { return setCall(nil) }
         let name = (o["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Unknown caller"
         let s: Call.State = state == "active" ? .active : .ringing
         let isNew = call?.id != id
@@ -328,18 +360,27 @@ final class PhoneLink {
         setCall(Call(id: id, name: name, app: o["app"] as? String ?? "Phone", state: s, since: since))
     }
 
-    /// Rings gently until it's answered, declined or you open the notch. The phone itself is usually silent.
+    /// Your ringtone, until it's answered, declined or you open the notch. Only this Mac rings; the call's sound stays on the phone.
     private func ring() {
-        guard call?.state == .ringing else { ringTimer?.invalidate(); ringTimer = nil; return }
-        guard ringTimer == nil else { return }
-        let play = { if AppSettings.shared.playSounds { NSSound(named: "Submarine")?.play() } }
-        play()
-        ringTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] t in
-            guard let c = self?.call, c.state == .ringing, c.pending == nil, NotchManager.shared?.activeVM?.isOpen != true else {
-                t.invalidate()                                  // stays set, so this call won't start ringing again
-                return
+        guard let c = call, c.state == .ringing, c.pending == nil else {
+            if ringTimer != nil { ringTimer?.invalidate(); ringTimer = nil; Ringer.shared.stop() }
+            if call == nil, pausedMusic {
+                pausedMusic = false
+                if !NowPlayingService.shared.isPlaying { NowPlayingService.shared.togglePlayPause() }
             }
-            play()
+            return
+        }
+        guard rung != c.id else { return }              // the name arriving late must not start it over
+        rung = c.id
+        let s = AppSettings.shared
+        if s.callPauseMusic, NowPlayingService.shared.isPlaying { NowPlayingService.shared.togglePlayPause(); pausedMusic = true }
+        guard s.playSounds, s.callSound else { return }
+        Ringer.shared.ring()
+        let wasOpen = NotchManager.shared?.activeVM?.isOpen == true
+        ringTimer?.invalidate()
+        ringTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] t in
+            guard !wasOpen, NotchManager.shared?.activeVM?.isOpen == true else { return }
+            t.invalidate(); self?.ringTimer = nil; Ringer.shared.stop()
         }
     }
 
@@ -354,11 +395,17 @@ final class PhoneLink {
     // MARK: What you can do from the notch
 
     func answer() { if call?.state == .ringing { act("answer", "Answering…") } }
+    /// Declines, then the phone texts whoever was calling.
+    func decline(saying text: String) {
+        guard let c = call, c.state == .ringing, c.pending == nil else { return }
+        let id = newText(to: c.name)
+        act("decline", "Declining…", ["text": text, "sms": id])
+    }
     func declineOrHangUp() { act(call?.state == .active ? "hangup" : "decline", call?.state == .active ? "Ending…" : "Declining…") }
 
-    private func act(_ cmd: String, _ label: String) {
+    private func act(_ cmd: String, _ label: String, _ extra: [String: Any] = [:]) {
         guard var c = call, c.pending == nil else { return }
-        send(["c": cmd, "id": c.id], ttl: 15)
+        send(extra.merging(["c": cmd, "id": c.id]) { $1 }, ttl: 15)
         c.pending = label
         setCall(c)
         let id = c.id
@@ -403,6 +450,110 @@ final class PhoneLink {
 
     private func stopFinding() { findWork?.cancel(); findWork = nil; ringingPhone = false }
 
+    // MARK: Text messages
+
+    func findContacts(_ q: String) {
+        commands.removeAll { $0.body["c"] as? String == "contacts" }      // only the latest letters matter
+        send(["c": "contacts", "query": String(q.prefix(60))], ttl: 8)
+    }
+
+    func text(_ body: String, to c: Contact) {
+        let id = newText(to: c.name)
+        send(["c": "sms", "id": id, "to": c.number, "text": String(body.prefix(1500))], ttl: 20)
+    }
+
+    private func newText(to name: String) -> String {
+        let id = UUID().uuidString
+        texting = Outgoing(id: id, name: name, state: .sending)
+        // Never resend by ourselves: a text that did go out would arrive twice.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 40) { [weak self] in
+            if self?.texting?.id == id, self?.texting?.state == .sending { self?.texted(id, .failed("No answer from your phone. Check there before sending again.")) }
+        }
+        return id
+    }
+
+    private func texted(_ id: String, _ s: Outgoing.State) {
+        guard var t = texting, t.id == id else { return }
+        t.state = s
+        texting = t
+        if case .failed(let why) = s {
+            PeekCenter.shared.post(Peek(symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Text to \(t.name) not sent", subtitle: why, tool: .phone, duration: 5, lead: "Text", short: "Not sent", tag: "phone-sms"))
+        } else {
+            PeekCenter.shared.post(Peek(symbol: "checkmark", tint: .callGreen, title: "Text sent to \(t.name)", subtitle: nil, tool: .phone, duration: 2.5, lead: "Text", short: "Sent", tag: "phone-sms"))
+        }
+    }
+    func clearText() { texting = nil }
+
+    // MARK: Settings, shared with the phone app
+
+    func pause(until d: Date?) {
+        pausedUntil = d
+        UserDefaults.standard.set(d, forKey: "phonePause")
+        settingsChanged()
+    }
+
+    /// What the app's Controls page shows. This Mac owns it; the phone asks for changes with "set" events.
+    private var settings: [String: Any] {
+        let s = AppSettings.shared
+        return ["c": "set", "alerts": alertsOn, "text": showText, "calls": s.phoneCalls, "sound": s.callSound, "tone": s.callTone, "tones": Ringer.names,
+                "song": Ringer.shared.songName ?? "", "vol": Int((s.callVolume * 100).rounded()), "music": s.callPauseMusic, "battery": s.phoneBattery,
+                "clip": s.phoneAutoClip, "pause": paused ? pausedUntil!.timeIntervalSince1970 * 1000 : 0, "rules": rules.mapValues(\.rawValue), "apps": apps]
+    }
+
+    func settingsChanged() {
+        guard connected else { return }                 // the next hello carries them
+        settingsWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.commands.removeAll { $0.body["c"] as? String == "set" }
+            self.send(self.settings, ttl: 60)
+        }
+        settingsWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: w)
+    }
+
+    private func change(_ e: [String: Any]) {
+        let s = AppSettings.shared, on = e["v"] as? Bool
+        switch e["k"] as? String {
+        case "alerts": if let on { alertsOn = on }
+        case "text": if let on { showText = on }
+        case "calls": if let on { s.phoneCalls = on }
+        case "sound": if let on { s.callSound = on }
+        case "music": if let on { s.callPauseMusic = on }
+        case "battery": if let on { s.phoneBattery = on }
+        case "clip": if let on { s.phoneAutoClip = on }
+        case "vol": if let v = (e["v"] as? NSNumber)?.doubleValue { s.callVolume = min(1, max(0, v / 100)) }
+        case "tone": if let t = e["v"] as? String, Ringer.exists(t) { s.callTone = t; if s.playSounds { Ringer.shared.preview() } }
+        case "pause": if let m = (e["v"] as? NSNumber)?.doubleValue { pause(until: m > 0 ? Date().addingTimeInterval(min(m, 10_080) * 60) : nil) }
+        case "rule": if let p = e["pkg"] as? String, let r = (e["v"] as? String).flatMap(Rule.init) { setRule(r, for: p) }
+        default: break
+        }
+        settingsChanged()       // also when refused, so the phone shows what is true
+    }
+
+    func macFound() { send(["c": "findmacstop"], ttl: 30) }
+
+    private func checkBattery() {
+        guard let b = battery else { return }
+        if charging || b > 25 { saidLow = false }
+        if !charging || b < 95 { saidFull = false }
+        guard AppSettings.shared.phoneBattery else { return }
+        if !charging, b <= 20, !saidLow {
+            saidLow = true
+            PeekCenter.shared.post(Peek(symbol: "battery.25percent", tint: .orange, title: "Your phone is at \(b)%", subtitle: "Time to charge it", tool: .phone, duration: 5, lead: "Phone", short: "\(b)% left", tag: "phone-battery"))
+        } else if charging, b >= 100, !saidFull {
+            saidFull = true
+            PeekCenter.shared.post(Peek(symbol: "battery.100percent.bolt", tint: .callGreen, title: "Your phone is fully charged", subtitle: nil, tool: .phone, duration: 4, lead: "Phone", short: "Charged", tag: "phone-battery"))
+        }
+    }
+
+    /// "Copy on the Mac, paste on the phone".
+    func mirrorClipboard(_ t: String) {
+        guard !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, t.utf8.count <= Self.maxClip, connected else { return }
+        commands.removeAll { $0.body["auto"] as? Bool == true }
+        send(["c": "clip", "text": t, "auto": true], ttl: 60)
+    }
+
     static let maxClip = 200_000      // Android refuses clipboards much larger than this
 
     /// Puts text on the phone's clipboard. False if it has to go another way.
@@ -418,6 +569,7 @@ final class PhoneLink {
         let wasOff = rules[pkg] == .off
         rules[pkg] = r == .auto ? nil : r
         store(rules, "phoneRules")
+        settingsChanged()
         if r == .off { withAnimation { notes.removeAll { $0.pkg == pkg } } }
         if r == .off || wasOff {        // enforced on the phone, so a silenced app's text never leaves it
             send(["c": "off", "pkgs": rules.filter { $0.value == .off }.map(\.key)])

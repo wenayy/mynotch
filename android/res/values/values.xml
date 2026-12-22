@@ -1,12 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="icon_bg">#000000</color>
-    <style name="App" parent="@android:style/Theme.DeviceDefault.NoActionBar">
-        <item name="android:windowBackground">@android:color/black</item>
+    <string name="send_photos">Send photos</string>
+    <string name="send_files">Send files</string>
+    <string name="send_clip">Paste to Mac</string>
+    <string name="ring_mac">Find my Mac</string>
+    <style name="App" parent="@android:style/Theme.DeviceDefault.DayNight">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowActionBar">false</item>
         <item name="android:colorAccent">#D97757</item>
     </style>
     <style name="Sheet" parent="@android:style/Theme.DeviceDefault.Dialog.NoActionBar">
         <item name="android:colorAccent">#D97757</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
         <item name="android:windowCloseOnTouchOutside">false</item>
     </style>
+    <!-- Neutral, so they sit well with any of the six colours. -->
+    <style name="AskDark" parent="@android:style/Theme.DeviceDefault.Dialog.Alert">
+        <item name="android:colorAccent">#F6F6F8</item>
+        <item name="android:colorControlActivated">#F6F6F8</item>
+    </style>
+    <style name="AskLight" parent="@android:style/Theme.DeviceDefault.Light.Dialog.Alert">
+        <item name="android:colorAccent">#131316</item>
+        <item name="android:colorControlActivated">#131316</item>
+    </style>
+    <style name="Clear" parent="@android:style/Theme.Translucent.NoTitleBar" />
 </resources>

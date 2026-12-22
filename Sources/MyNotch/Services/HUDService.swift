@@ -107,14 +107,14 @@ final class HUDService {
     func setVolume(_ v: Float) {
         var value = min(1, max(0, v))
         var a = volumeAddress
-        AudioObjectSetPropertyData(device, &a, 0, nil, UInt32(MemoryLayout<Float32>.size), &value)
+        AudioObjectSetPropertyData(device == 0 ? defaultOutputDevice() : device, &a, 0, nil, UInt32(MemoryLayout<Float32>.size), &value)
         if value > 0, muted { setMuted(false) }
     }
 
     func setMuted(_ m: Bool) {
         var value: UInt32 = m ? 1 : 0
         var a = muteAddress
-        AudioObjectSetPropertyData(device, &a, 0, nil, UInt32(MemoryLayout<UInt32>.size), &value)
+        AudioObjectSetPropertyData(device == 0 ? defaultOutputDevice() : device, &a, 0, nil, UInt32(MemoryLayout<UInt32>.size), &value)
     }
 
     // C-function listeners, not blocks: a Swift closure is re-bridged to a new block on every call,

@@ -6,6 +6,7 @@ import android.app.PendingIntent;
 import android.app.Person;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -38,7 +39,9 @@ final class Calls {
     private String pkg = "", key = "";
     private boolean phoneApp;                   // a normal phone call, whichever system app announced it
     private boolean sim;                        // …and Android tells us itself when it connects and ends
+    private Uri person;                         // who, as a phone number or contact, if the notification says
     private PendingIntent answer, end;
+    private boolean ending;                     // you ended it from the Mac
     private boolean simRinging;
     private boolean busy;                       // a phone call is connected
     private final Supplier<StatusBarNotification[]> showing;
@@ -55,6 +58,9 @@ final class Calls {
         return i == null ? null : new JSONObject().put("e", "call").put("id", i).put("state", state).put("name", name).put("app", app);
     }
 
+    String id() { return id; }
+    String name() { return name; }
+    Uri person() { return person; }
     boolean ringing() { return id != null && state.equals("ringing"); }
 
     private void tell() { try { JSONObject o = current(); if (o != null) out.accept(o); } catch (JSONException ignored) { } }
@@ -68,6 +74,8 @@ final class Calls {
         name = "";
         state = "ringing";
         answer = end = null;
+        person = null;
+        ending = false;
         key = "";
     }
 
@@ -106,6 +114,10 @@ final class Calls {
         } else if (!same) return;
 
         String who = caller(x);
+        if (android.os.Build.VERSION.SDK_INT >= 31) {
+            Person one = x.getParcelable("android.callPerson");
+            if (one != null && one.getUri() != null) person = Uri.parse(one.getUri());
+        }
         boolean changed = false;
         if (!who.isEmpty() && !who.equals(name)) { name = who; changed = true; }
         if (ongoing && state.equals("ringing") && !(sim && simRinging)) { state = "active"; changed = true; }
@@ -120,7 +132,7 @@ final class Calls {
         if (id == null || sim || !s.getKey().equals(key)) return;
         // WhatsApp swaps its ringing notification for an ongoing one; give that a moment to appear.
         String was = id, k = key;
-        main.postDelayed(() -> { if (was.equals(id) && k.equals(key)) finish(); }, 1500);
+        main.postDelayed(() -> { if (was.equals(id) && k.equals(key)) finish(); }, ending ? 0 : 1500);
     }
 
     private static String caller(Bundle x) {
@@ -181,6 +193,7 @@ final class Calls {
     @SuppressWarnings("deprecation")
     void end(String which) throws Exception {
         if (!which.equals(id)) return;
+        ending = true;
         if (phoneApp && mayControl() && android.os.Build.VERSION.SDK_INT >= 28) telecom().endCall();
         else if (end != null) NoteService.fire(ctx, end);
     }

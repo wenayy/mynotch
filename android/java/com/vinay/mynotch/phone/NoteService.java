@@ -41,6 +41,7 @@ public final class NoteService extends NotificationListenerService implements Li
     Calls calls;
     private Inbox inbox;
     Finder finder;
+    private Shots shots;
     private final BroadcastReceiver moments = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) { if (link != null) link.maybeBack(); }
     };
@@ -56,6 +57,8 @@ public final class NoteService extends NotificationListenerService implements Li
         f.addAction("android.net.wifi.WIFI_AP_STATE_CHANGED");
         if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(moments, f, RECEIVER_EXPORTED); else registerReceiver(moments, f);
         link = new Link(this, this);
+        shots = new Shots(this);
+        shots.update();
         live = this;
         link.start();
     }
@@ -69,11 +72,18 @@ public final class NoteService extends NotificationListenerService implements Li
 
     private void shutDown() {
         if (live == this) live = null;
-        if (link != null) { link.stop(); unregisterReceiver(moments); finder.stop(); }
+        if (link != null) { link.stop(); unregisterReceiver(moments); finder.stop(); shots.stop(); }
         link = null;
     }
 
     static void resync() { NoteService s = live; if (s != null && s.link != null) s.link.resync(); }
+
+    // For the app's screens, whether or not Android is running this service right now.
+
+    static void emit(JSONObject e) { NoteService s = live; if (s != null && s.link != null) s.link.send(e); }
+    static JSONObject call() { NoteService s = live; try { return s == null || s.calls == null ? null : s.calls.current(); } catch (JSONException e) { return null; } }
+    static void settings() { NoteService s = live; if (s != null && s.shots != null) s.shots.update(); }
+    static boolean fetch(String id, String name, long size) { NoteService s = live; if (s == null || s.inbox == null) return false; s.inbox.again(id, name, size); return true; }
 
     // MARK: phone → Mac
 
@@ -128,7 +138,8 @@ public final class NoteService extends NotificationListenerService implements Li
             now.put(n.getKey(), content(n, o));
         }
         synchronized (sent) { sent.clear(); sent.putAll(now); }
-        JSONObject m = new JSONObject().put("notes", notes);        // the Mac asks for icons it lacks
+        JSONObject m = new JSONObject().put("notes", notes)        // the Mac asks for icons it lacks
+                .put("caps", new JSONObject().put("sms", Sms.allowed(this)).put("contacts", Sms.contacts(this)));
         JSONObject call = calls.current();
         return call == null ? m : m.put("call", call);
     }
@@ -208,7 +219,14 @@ public final class NoteService extends NotificationListenerService implements Li
         if (link == null) return false;
         switch (c.getString("c")) {
             case "answer": calls.answer(c.getString("id")); return true;
-            case "decline": case "hangup": calls.end(c.getString("id")); return true;
+            case "decline": case "hangup":
+                if (c.has("sms") && c.getString("id").equals(calls.id())) Sms.answer(this, c.getString("sms"), calls.person(), calls.name(), c.getString("text"), NoteService::emit);
+                calls.end(c.getString("id"));
+                return true;
+            case "sms": Sms.send(this, c.getString("id"), c.getString("to"), c.getString("text"), NoteService::emit); return true;
+            case "contacts": Sms.find(this, c.getString("query"), NoteService::emit); return true;
+            case "set": Mac.save(this, c); return true;
+            case "findmacstop": Mac.ringing = false; return true;
             case "dismiss": cancelNotification(c.getString("key")); return true;
             case "get": inbox.fetch(c.getString("id"), c.getString("name"), c.getLong("size")); return true;
             case "ring": finder.start(); return true;

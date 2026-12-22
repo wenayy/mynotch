@@ -117,7 +117,7 @@ Add it to your Home Screen now (⋮ → Add to Home screen, or Share → Add to 
   const tok=h||localStorage.getItem(k);
   const $=s=>document.getElementById(s);
   const say=(t,m)=>{$('h').textContent=t;$('msg').textContent=m||''};
-  if(!tok)return say("Scan the QR code once","Open MyNotch on your Mac → Shelf → Send from your phone, and scan the code with this phone.");
+  if(!tok)return say("Scan the QR code once","Open the Phone tab in MyNotch on your Mac and scan the code there with this phone.");
   let a;
   try{const r=await fetch('/a/'+id,{cache:'no-store'});if(r.ok)a=await r.json()}catch(_){}
   if(!a)return say("Can't look up your Mac","This phone needs internet for a second to find your Mac. Check mobile data, then reopen.");
@@ -127,7 +127,7 @@ Add it to your Home Screen now (⋮ → Add to Home screen, or Share → Add to 
   localStorage.setItem('seen:'+id,'1');
   const mins=Math.round((Date.now()-a.t)/60000);
   if(first){say("MyNotch","");$('tip').style.display='block';go.style.display='inline-block';return}
-  if(mins>90){say("Your Mac hasn't checked in for "+(mins>120?Math.round(mins/60)+" h":mins+" min"),"Make sure MyNotch is running with Send from your phone turned on and the Mac is on your hotspot.");go.style.display='inline-block';return}
+  if(mins>90){say("Your Mac hasn't checked in for "+(mins>120?Math.round(mins/60)+" h":mins+" min"),"Make sure MyNotch is running and the Mac is on your hotspot or the same Wi-Fi.");go.style.display='inline-block';return}
   location.replace(target);
 })();
 </script></body></html>`;
@@ -146,19 +146,23 @@ section{margin:0 0 28px}section p{font-size:15px;margin:0 0 12px}
 a{display:flex;align-items:center;justify-content:center;min-height:52px;border-radius:26px;text-decoration:none;font-weight:600}
 a:focus-visible{outline:3px solid #f5f5f7;outline-offset:3px}
 details{margin-top:14px;color:#a1a1a6;font-size:15px}summary{color:#f5f5f7;padding:8px 0}code{color:#f5f5f7}
-.go{background:#d97757;color:#000}.get{background:#2c2c2e;color:#f5f5f7}
+.in{display:inline;color:#f5f5f7;text-decoration:underline;font-weight:400}.go{background:#d97757;color:#000}.get{background:#2c2c2e;color:#f5f5f7}
 </style></head><body><main>
-<img src="/icon.png" alt=""><h1 id="h">See your calls and messages in your Mac's notch</h1><p id="m">Two steps, once.</p>
+<img src="/icon.png" alt=""><h1 id="h">Your phone, in your Mac's notch</h1><p id="m">Calls, messages, files and text, both ways. Two steps, once.</p>
 <div id="steps">
 <section><h2>1. Install the app</h2><p>Open the download and allow installs from your browser if Android asks.</p><a class="get" href="/mynotch.apk">Download MyNotch for Android</a>
 <details><summary>"App blocked to protect your device"?</summary><p>In some countries, India included, Google blocks every app that reads notifications when it comes from a browser. Install it from your Mac by USB cable instead: turn on USB debugging on the phone, then run <code>./scripts/android.sh install</code> in the MyNotch project. Leave Play Protect on.</p></details></section>
 <section><h2>2. Connect</h2><p>Come back to this page after installing.</p><a class="go" id="go">Connect this phone</a></section>
+<p>Only want files and text? <a class="in" id="web">Use the browser, no app</a></p>
 </div></main><script>
 (()=>{
   const id=location.pathname.split('/')[2], s=location.hash.slice(1), $=x=>document.getElementById(x);
   const stop=(h,m)=>{$('h').textContent=h;$('m').textContent=m;$('steps').remove()};
   if(!/^[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+$/.test(s))return stop('Scan the code again','Open the Phone tab in MyNotch on your Mac and scan the code there.');
-  if(!/Android/i.test(navigator.userAgent))return stop('This needs an Android phone','iPhones do not let other apps read calls and notifications. You can still send files: use the code in the Shelf tab.');
+  // iPhones don't let apps read calls and notifications. Files and text work in the browser, with the same code.
+  const web='/m/'+id+'#'+s.split('.')[0];
+  if(!/Android/i.test(navigator.userAgent))return location.replace(web);
+  $('web').href=web;
   // Handed only to our app, by package name, so no other app can catch the key.
   $('go').href='intent://pair/'+id+'/'+s+'#Intent;scheme=mynotch;package=com.vinay.mynotch.phone;end';
 })();

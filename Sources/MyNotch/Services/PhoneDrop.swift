@@ -5,10 +5,10 @@ import Network
 import SystemConfiguration
 import CryptoKit
 
-/// Drop from iPhone: a tiny HTTP server on the local network. The phone scans a QR code, opens
-/// an upload page in Safari (nothing to install) and sends photos, files or text. Files land on
-/// the Shelf, text goes straight to the clipboard. Every request must carry the secret token in
-/// its path; the server only runs while the user has it switched on.
+/// Files and text between phone and Mac: a tiny HTTP server on the local network. The Android app
+/// uses it directly; an iPhone gets the same through a page in its browser. Files land on the Shelf,
+/// text goes straight to the clipboard. Every request must carry the secret token in its path; the
+/// server only runs while the user has it switched on.
 @Observable
 final class PhoneDrop {
     static let shared = PhoneDrop()
@@ -305,7 +305,7 @@ final class PhoneDrop {
         for i in outbox.indices where outbox[i].url != nil { outbox[i].sending = true }
         for o in waiting {
             let size = (try? o.url!.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-            PhoneLink.shared.send(["c": "get", "id": o.id, "name": o.name, "size": size], ttl: 60)
+            PhoneLink.shared.send(["c": "get", "id": o.id, "name": o.name.precomposedStringWithCanonicalMapping, "size": size], ttl: 60)
         }
         guard news else { return }
         PeekCenter.shared.post(Peek(symbol: "arrow.up", tint: .accentColor, title: waiting.count == 1 ? "Sending \(waiting[0].name)" : "Sending \(waiting.count) files",
@@ -366,6 +366,18 @@ final class PhoneDrop {
         }
     }
 
+    /// The Shelf, newest first, so the app can fetch from it while you're away from the Mac.
+    fileprivate func shelf() -> [[String: Any]] {
+        DispatchQueue.main.sync { ShelfStore.shared.items }.reversed().compactMap { i in
+            guard let v = try? i.url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey]), v.isDirectory != true, let size = v.fileSize else { return nil }
+            return ["id": i.id.uuidString, "name": i.name.precomposedStringWithCanonicalMapping, "size": size, "time": i.added.timeIntervalSince1970 * 1000]
+        }
+    }
+    fileprivate func shelfFile(_ id: String) -> URL? {
+        guard let u = UUID(uuidString: id) else { return nil }
+        return DispatchQueue.main.sync { ShelfStore.shared.items.first { $0.id == u }?.url }
+    }
+
     fileprivate func macClipboard() -> String {
         DispatchQueue.main.sync { NSPasteboard.general.string(forType: .string) ?? "" }
     }
@@ -396,7 +408,7 @@ final class PhoneDrop {
             let ext = (name as NSString).pathExtension
             name = String(name.prefix(110)) + (ext.isEmpty ? "" : "." + ext.prefix(8))
         }
-        return name.isEmpty ? "From iPhone" : name
+        return name.isEmpty ? "From phone" : name
     }
 }
 
@@ -503,10 +515,14 @@ private final class Client {
                 }
                 let d = (try? JSONSerialization.data(withJSONObject: list)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
                 return respond(200, d, type: "application/json")
+            case "shelf":
+                let d = (try? JSONSerialization.data(withJSONObject: owner.shelf())).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+                return respond(200, d, type: "application/json")
             case "clipboard":
                 return respond(200, owner.macClipboard())
             case "get":
-                guard path.count >= 4, let url = owner.outgoing().first(where: { $0.id == path[3] })?.url else { return respond(404, "Not found") }
+                guard path.count >= 4, let url = owner.outgoing().first(where: { $0.id == path[3] })?.url ?? owner.shelfFile(String(path[3]))
+                else { return respond(404, "Not found") }
                 return respondFile(url)
             default: return respond(404, "Not found")
             }
@@ -524,7 +540,7 @@ private final class Client {
         case "file":
             guard len > 0 else { return respond(400, "Empty file") }
             guard len <= PhoneDrop.maxFileBytes else { return respond(413, "File too large (2 GB max)") }
-            var name = "From iPhone"
+            var name = "From phone"
             for kv in query.split(separator: "&") where kv.hasPrefix("name=") { name = String(kv.dropFirst(5)) }
             if let free = (try? owner.incoming.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage,
                free > 0, free < Int64(len) + 500_000_000 { return respond(507, "Disk full") }

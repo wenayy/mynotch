@@ -219,11 +219,12 @@ final class ClipboardService {
         changeCount = pb.changeCount
         if pb.changeCount == ownChangeCount { return }   // our own Copy / Paste
         let s = AppSettings.shared
-        guard s.clipboardEnabled else { return }
         let types = Set((pb.types ?? []).map(\.rawValue))
         if !types.isDisjoint(with: Self.concealed) { return }
         let front = NSWorkspace.shared.frontmostApplication
         if let id = front?.bundleIdentifier, s.clipboardIgnoredApps.contains(id) { return }
+        if s.phoneAutoClip, !types.contains(NSPasteboard.PasteboardType.fileURL.rawValue), let t = pb.string(forType: .string) { PhoneLink.shared.mirrorClipboard(t) }
+        guard s.clipboardEnabled else { return }
 
         var item: ClipItem?
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {

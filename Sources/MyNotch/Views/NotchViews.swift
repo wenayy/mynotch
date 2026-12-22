@@ -287,7 +287,7 @@ struct OpenNotchView: View {
                 HStack(spacing: 12) {
                     Text(call.name).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
                     Text(call.state == .ringing ? "is calling" : call.app).font(.system(size: 11.5)).foregroundStyle(Theme.secondary)
-                    CallControls(call: call)
+                    CallControls(call: call, canText: true)
                 }
                 .padding(.leading, 16).padding(.trailing, 7).padding(.vertical, 6)
                 .background(Capsule().fill(Color(white: 0.13)).shadow(color: .black.opacity(0.4), radius: 8))

@@ -7,24 +7,27 @@ import UniformTypeIdentifiers
 struct ShelfView: View {
     private var shelf: ShelfStore { .shared }
     @State private var targeted = false
-    @State private var showPhone = false
     @State private var fresh: UUID?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 SectionLabel(text: "Shelf", trailing: shelf.items.isEmpty ? nil : "\(shelf.items.count) item\(shelf.items.count == 1 ? "" : "s")")
-                PillButton(title: showPhone ? "Done" : "From phone", symbol: "iphone") {
-                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { showPhone.toggle() }
+                if PhoneDrop.shared.receiving > 0 {
+                    ProgressView().controlSize(.small)
+                    Text("Receiving from your phone").font(.system(size: 11)).foregroundStyle(Theme.secondary)
                 }
-                if !shelf.items.isEmpty, !showPhone {
+                if !PhoneLink.shared.isPaired {
+                    PillButton(title: "Connect phone", symbol: "iphone") { NotchManager.shared?.activeVM?.select(.phone) }
+                } else if !shelf.items.isEmpty {
+                    PillButton(title: "All to phone", symbol: "iphone") { PhoneDrop.shared.send(shelf.items.map(\.url)) }
+                }
+                if !shelf.items.isEmpty {
                     PillButton(title: "AirDrop all", symbol: "airplayaudio") { shelf.airDrop(shelf.items.map(\.url)) }
                     PillButton(title: "Clear", symbol: "trash") { shelf.clear() }
                 }
             }
-            if showPhone {
-                PhoneDropPanel()
-            } else if shelf.items.isEmpty {
+            if shelf.items.isEmpty {
                 dropHint
             } else {
                 ScrollViewReader { proxy in
@@ -43,10 +46,10 @@ struct ShelfView: View {
             }
         }
         .onDrop(of: [.fileURL, .url, .image, .plainText], isTargeted: $targeted) { shelf.accept($0) }
-        // Something arrived from the phone: leave the QR panel and show it on the Shelf, highlighted.
+        // Something arrived from the phone: highlight it.
         .onChange(of: shelf.items.count) { old, new in
             guard new > old, let last = shelf.items.last, last.fromPhone else { return }
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { showPhone = false; fresh = last.id }
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) { fresh = last.id }
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { if fresh == last.id { withAnimation { fresh = nil } } }
         }
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(targeted ? Theme.accent : .clear, lineWidth: 1.5))
@@ -550,67 +553,5 @@ extension Color {
         if s.count == 3 { s = s.map { "\($0)\($0)" }.joined() }
         guard s.count == 6, let v = UInt32(s, radix: 16) else { return nil }
         self.init(hex: v)
-    }
-}
-
-// MARK: - Drop from phone
-
-private struct PhoneDropPanel: View {
-    private var drop: PhoneDrop { .shared }
-
-    var body: some View {
-        HStack(spacing: 16) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(drop.running ? Color.white : Color.white.opacity(0.06))
-                if let url = drop.url, let img = PhoneDrop.qrImage(for: url.absoluteString, size: 220) {
-                    Image(nsImage: img).interpolation(.none).resizable().padding(8)
-                } else if drop.running || drop.starting {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Image(systemName: "qrcode").font(.system(size: 34)).foregroundStyle(Theme.tertiary)
-                }
-            }
-            .frame(width: 124, height: 124)
-            VStack(alignment: .leading, spacing: 6) {
-                Text(drop.running ? (drop.url == nil ? "Connect this Mac to Wi-Fi" : "Scan with your phone camera") : "Send from your phone")
-                    .font(.system(size: 13, weight: .semibold))
-                Text(drop.running
-                     ? "iPhone or Android — opens a page in the browser, no app needed. Photos and files land here on the Shelf; text goes to your clipboard. Phone and Mac must be on the same Wi-Fi."
-                     : "Turns on a private upload page for your Mac on this Wi-Fi network. Only someone with the QR code's secret link can send.")
-                    .font(.system(size: 10.5)).foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true)
-                if drop.running {
-                    Text(drop.lastSeen != nil ? "Already scanned? Just open the saved MyNotch page on your phone — same link every time."
-                                              : "Scan once, then add the first page that opens to your phone's Home Screen — no scanning next time.")
-                        .font(.system(size: 9.5)).foregroundStyle(Theme.tertiary)
-                }
-                if !drop.outbox.isEmpty {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.up.forward.app").font(.system(size: 10)).foregroundStyle(Theme.accent)
-                        Text("\(drop.outbox.count) waiting on your phone's page").font(.system(size: 10, weight: .semibold))
-                        Button("Clear") { drop.clearOutbox() }.buttonStyle(.plain).font(.system(size: 10)).foregroundStyle(Theme.secondary)
-                    }
-                }
-                if let e = drop.error { Text(e).font(.system(size: 10)).foregroundStyle(.red) }
-                HStack(spacing: 6) {
-                    if drop.running {
-                        PillButton(title: "Copy link", symbol: "link") {
-                            let pb = NSPasteboard.general; pb.clearContents()
-                            pb.setString(drop.url?.absoluteString ?? "", forType: .string)
-                        }
-                        PillButton(title: "Turn off", symbol: "power") { drop.stop() }
-                            .help(PhoneLink.shared.isPaired ? "Also stops calls and notifications from your phone" : "Stop receiving")
-                        if drop.receiving > 0 {
-                            ProgressView().controlSize(.small)
-                            Text("Receiving \(drop.receiving)…").font(.system(size: 10)).foregroundStyle(Theme.secondary)
-                        }
-                    } else {
-                        PillButton(title: "Turn on", symbol: "antenna.radiowaves.left.and.right") { drop.start() }
-                    }
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .onAppear { if !drop.running { drop.start() } }   // opening the panel is the intent to receive
     }
 }

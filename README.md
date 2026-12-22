@@ -45,13 +45,17 @@ Live Claude Code &amp; Codex limits, your apps, music, clipboard, shelf, file co
 
 ### Android phone
 
-- **Calls** — see who's calling and answer, decline or hang up from the notch, for normal calls and apps like WhatsApp. The sound stays on the phone or its headset.
-- **Notifications** — messages pop up in the notch even on Do Not Disturb, the rest wait quietly in the Phone tab. Reply, use their buttons, or clear them on both. Per app: Automatic, Always alert, List only or Never send.
-- **Files both ways, 2 GB each** — phone: Share → MyNotch. Mac: drag onto the notch → Phone, and they land in the phone's Downloads. Folders arrive zipped.
-- **Text both ways** — Mac: Send to phone puts it on the phone's clipboard. Phone: select text → Send to Mac.
-- **Ring my phone**, even on silent.
+One app, one code. Scan it once and everything below works, both ways.
 
-**Set up:** connect the phone by USB with USB debugging on and run `./scripts/android.sh install` (needs the Android SDK, no Gradle). Then open the **Phone** tab, scan the code with the phone's camera and tap **Connect**. The page behind the code also has the app as a download, but in some countries Google blocks any app that reads notifications when it comes from a browser.
+- **Calls** — see who's calling and answer, decline or hang up from the notch, for normal calls and apps like WhatsApp. The Mac rings with one of macOS's ringtones or your own song, at its own volume, and pauses your music. You talk on the phone or its headset. Can't talk? Decline with a text.
+- **Notifications** — messages pop up in the notch even on Do Not Disturb, the rest wait quietly in the Phone tab. Reply, use their buttons, or clear them on both. Per app: Automatic, Always alert, List only or Never send. Pause them for an hour or until morning.
+- **Text messages** — write one on the Mac, to a name or a number; your phone's SIM sends it.
+- **Files both ways, 2 GB each** — from the app, or Share → MyNotch anywhere on the phone; sending carries on after you leave. Mac: drag onto the notch → Phone, and they land in the phone's Downloads. The app can also pick files from the Mac's Shelf, and send new screenshots by itself.
+- **Clipboard both ways** — a button in the app, a Quick Settings button, Send to Mac on selected text, and optionally everything you copy on the Mac (passwords are skipped).
+- **Find my phone** from the Mac, **find my Mac** from the phone, and a word when the phone's battery is low or full.
+- The app's Settings change the Mac's too, and the other way round. Light or dark, six colours.
+
+**Set up:** connect the phone by USB with USB debugging on and run `./scripts/android.sh install` (needs the Android SDK, no Gradle). Then open the **Phone** tab, scan the code with the phone's camera and tap **Connect**. The page behind the code also has the app as a download, but in some countries Google blocks any app that reads notifications when it comes from a browser. On an iPhone the same code opens a page for files and text.
 
 Calls, notifications and copied text go directly over your hotspot or Wi-Fi, sealed with AES-256; files go directly too, protected by the Wi-Fi's own encryption. A small Cloudflare Worker (`link/`, deploy with `npx wrangler deploy`) only stores the Mac's local address, so the link survives address changes.
 

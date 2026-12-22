@@ -208,7 +208,8 @@ final class Link {
         byte[] plain = m.toString().getBytes(StandardCharsets.UTF_8);
         JSONObject r = new JSONObject(new String(Wire.post(ip, s.getInt("port", 51515), p.key, plain, timeout, slot), StandardCharsets.UTF_8));
         if (!id.equals(r.optString("n"))) throw new GeneralSecurityException("stale answer");
-        macName = r.optString("mac", "your Mac");
+        String mac = r.optString("mac", "your Mac");
+        if (!mac.equals(macName)) { macName = mac; s.edit().putString("macName", mac).apply(); }
         status = Status.CONNECTED;
         JSONArray cmds = r.optJSONArray("cmds");
         synchronized (this) {

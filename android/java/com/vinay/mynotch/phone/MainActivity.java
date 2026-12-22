@@ -1,225 +1,245 @@
 package com.vinay.mynotch.phone;
 
-import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
-import android.content.ComponentName;
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.graphics.Color;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
+import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.PowerManager;
-import android.provider.Settings;
+import android.provider.MediaStore;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.Button;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
 
-/** Pairing and a short setup list. After that there's no reason to open this again. */
+/** The app: Home, Files and Settings, with inner pages on top. */
 public final class MainActivity extends Activity {
-    private static final int TEXT = 0xFFF5F5F7, MUTED = 0xFFA1A1A6, CARD = 0xFF1C1C1E, CORAL = 0xFFD97757, GREEN = 0xFF34D35F;
+    static final String SENT = "com.vinay.mynotch.phone.SENT_LIST", RECEIVED = "com.vinay.mynotch.phone.RECEIVED_LIST";
+    private static final int PICK = 40;
 
-    private final Handler ui = new Handler(Looper.getMainLooper());
-    private LinearLayout page;
-    private String shown = "";
+    Ui ui;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Deque<Page> stack = new ArrayDeque<>();
+    private Page page;
+    private ScrollView scroll;
+    private FrameLayout holder;
+    private LinearLayout nav;
+    private int tab, files;
+    private boolean paired, front;
+    private String caps = "";
+    private int top, bottom;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
-        page = new LinearLayout(this);
-        page.setOrientation(LinearLayout.VERTICAL);
-        ScrollView scroll = new ScrollView(this);
-        scroll.setClipToPadding(false);
-        scroll.addView(page);
-        scroll.setOnApplyWindowInsetsListener((v, i) -> {
-            v.setPadding(dp(22), i.getSystemWindowInsetTop() + dp(28), dp(22), i.getSystemWindowInsetBottom() + dp(28));
-            return i;
-        });
-        setContentView(scroll);
-        if (b == null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) offerPairing(getIntent());
+        if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
+        if (b != null) { tab = b.getInt("tab"); files = b.getInt("files"); }
+        build();
+        if (b == null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) handle(getIntent());
     }
 
-    @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); offerPairing(i); }
-    @Override protected void onResume() { super.onResume(); shown = ""; tick(); }
-    @Override protected void onPause() { ui.removeCallbacksAndMessages(null); super.onPause(); }
+    @Override protected void onSaveInstanceState(Bundle b) { super.onSaveInstanceState(b); b.putInt("tab", tab); b.putInt("files", files); }
+    @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); setIntent(i); handle(i); }
+    @Override public void onConfigurationChanged(Configuration c) { super.onConfigurationChanged(c); restyle(); }
+    @Override protected void onResume() { super.onResume(); front = true; if (page != null) page.shown(); checkCaps(); tick(); }
+    @Override protected void onPause() { front = false; main.removeCallbacksAndMessages(null); if (page != null) page.hidden(); super.onPause(); }
+
+    @SuppressWarnings("deprecation")
+    @Override public void onBackPressed() {
+        if (!stack.isEmpty()) back();
+        else if (paired && tab != 0) tab(0);
+        else super.onBackPressed();
+    }
+
+    // MARK: Frame
+
+    private void build() {
+        ui = new Ui(this);
+        paired = Pairing.load(this) != null;
+        Window w = getWindow();
+        w.getDecorView().setBackgroundColor(ui.bg);
+        if (Build.VERSION.SDK_INT >= 30) {
+            int light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+            w.getInsetsController().setSystemBarsAppearance(ui.dark ? 0 : light, light);
+        } else if (!ui.dark) w.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        if (Build.VERSION.SDK_INT < 35) { w.setStatusBarColor(ui.bg); w.setNavigationBarColor(ui.bg); }
+        if (Build.VERSION.SDK_INT >= 29) w.setNavigationBarContrastEnforced(false);
+
+        LinearLayout root = ui.column();
+        root.setBackgroundColor(ui.bg);
+        scroll = new ScrollView(this);
+        scroll.setClipToPadding(false);
+        scroll.setVerticalScrollBarEnabled(false);
+        holder = new FrameLayout(this);
+        scroll.addView(holder, new FrameLayout.LayoutParams(-1, -2));
+        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        nav = ui.row();
+        nav.setBackgroundColor(ui.bg);
+        root.addView(nav, new LinearLayout.LayoutParams(-1, -2));
+        root.setOnApplyWindowInsetsListener((v, i) -> {
+            int keys = Build.VERSION.SDK_INT >= 30 ? i.getInsets(WindowInsets.Type.ime()).bottom : 0;
+            top = i.getSystemWindowInsetTop();
+            bottom = Math.max(keys, i.getSystemWindowInsetBottom());
+            root.setPadding(i.getSystemWindowInsetLeft(), 0, i.getSystemWindowInsetRight(), 0);
+            Ui.show(nav, paired && keys == 0);          // typing needs the room more
+            pad();
+            return i;
+        });
+        setContentView(root);
+        root.requestApplyInsets();
+        open(stack.isEmpty() ? null : stack.peek());
+    }
+
+    private void pad() {
+        boolean bar = nav.getVisibility() == View.VISIBLE;
+        // On a tablet or unfolded screen, keep lines readable instead of stretching them.
+        int width = getResources().getDisplayMetrics().widthPixels, side = Math.max(ui.dp(16), (width - ui.dp(600)) / 2);
+        scroll.setPadding(side, top + ui.dp(12), side, (bar ? 0 : bottom) + ui.dp(24));
+        nav.setPadding(side, ui.dp(6), side, bottom + ui.dp(6));
+    }
+
+    private void drawNav() {
+        nav.removeAllViews();
+        int[] icons = {R.drawable.i_home, R.drawable.i_files, R.drawable.i_controls};
+        String[] names = {"Home", "Files", "Settings"};
+        for (int i = 0; i < 3; i++) {
+            int n = i;
+            boolean on = tab == i;
+            LinearLayout t = ui.column();
+            t.setGravity(Gravity.CENTER);
+            t.setMinimumHeight(ui.dp(56));
+            FrameLayout pill = new FrameLayout(this);
+            if (on) pill.setBackground(ui.round((ui.accent & 0xFFFFFF) | (ui.dark ? 0x33000000 : 0x2E000000), 16));
+            ImageView ic = ui.icon(icons[i], on ? ui.tint : ui.muted, 23);
+            pill.addView(ic, new FrameLayout.LayoutParams(ui.dp(23), ui.dp(23), Gravity.CENTER));
+            t.addView(pill, ui.size(58, 31));
+            TextView label = ui.text(names[i], 12, on ? ui.text : ui.muted, true);
+            t.addView(label, ui.size(-2, -2));
+            ((LinearLayout.LayoutParams) label.getLayoutParams()).topMargin = ui.dp(4);
+            t.setBackground(ui.press(0, 20));
+            t.setSelected(on);
+            ui.action(t, () -> { if (tab != n || !stack.isEmpty()) tab(n); else scroll.smoothScrollTo(0, 0); });
+            nav.addView(t, ui.fill());
+        }
+    }
+
+    /** Null shows the current tab. */
+    private void open(Page inner) {
+        if (page != null) page.hidden();
+        page = inner != null ? inner : !paired ? new Connect(this) : tab == 1 ? new Files(this, files) : tab == 2 ? new Controls(this) : new Home(this);
+        holder.removeAllViews();
+        if (page.body.getParent() != null) ((FrameLayout) page.body.getParent()).removeView(page.body);
+        holder.addView(page.body, new FrameLayout.LayoutParams(-1, -2));
+        Ui.show(nav, paired);
+        drawNav();
+        pad();
+        scroll.scrollTo(0, 0);
+        page.shown();
+        page.refresh();
+        page.body.setAlpha(0);
+        page.body.animate().alpha(1).setDuration(140).start();
+    }
+
+    void tab(int n) { stack.clear(); tab = n; if (n != 1) files = 0; open(null); }
+    void push(Page p) { stack.push(p); open(p); }
+    void back() { stack.pop(); open(stack.peek()); }
+    void restyle() { int y = scroll.getScrollY(); stack.clear(); page = null; build(); scroll.post(() -> scroll.scrollTo(0, y)); }
+    int dialog() { return ui.dark ? R.style.AskDark : R.style.AskLight; }
+
+    String version() { try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (PackageManager.NameNotFoundException e) { return ""; } }
+
+    private void tick() {
+        main.removeCallbacksAndMessages(null);
+        if (!front) return;
+        if (paired != (Pairing.load(this) != null)) { stack.clear(); tab = 0; page = null; build(); }
+        page.refresh();
+        main.postDelayed(this::tick, 300);
+    }
+
+    /** Tell the Mac when texting or contacts were just allowed. */
+    private void checkCaps() {
+        String now = "" + Sms.allowed(this) + Sms.contacts(this) + Shots.allowed(this);
+        if (!caps.isEmpty() && !now.equals(caps)) { NoteService.settings(); NoteService.resync(); }
+        caps = now;
+    }
+
+    // MARK: What brings you here
+
+    private void handle(Intent i) {
+        String a = i == null || i.getAction() == null ? "" : i.getAction();
+        if (a.equals(Intent.ACTION_VIEW)) offerPairing(i);
+        else if (!paired) return;
+        else if (a.equals(SENT)) { files = 1; tab(1); files = 0; }
+        else if (a.equals(RECEIVED)) tab(1);
+        else if (a.endsWith(".PHOTOS")) pickPhotos();
+        else if (a.endsWith(".FILES")) pickFiles();
+        else if (a.endsWith(".RING")) ringMac();
+    }
 
     /** Any web page can fire our link, so pairing always asks: a hostile one would send notifications elsewhere. */
     private void offerPairing(Intent i) {
-        if (i == null || !Intent.ACTION_VIEW.equals(i.getAction())) return;
         Pairing p = Pairing.parse(i.getData());
-        AlertDialog.Builder d = new AlertDialog.Builder(this);
+        AlertDialog.Builder d = new AlertDialog.Builder(this, dialog());
         if (p == null) {
-            d.setTitle("That code didn't work").setMessage("Open the Phone tab in MyNotch on your Mac and scan the code again.")
-                    .setPositiveButton("OK", null).show();
+            d.setTitle("That code didn't work").setMessage("Open the Phone tab in MyNotch on your Mac and scan the code again.").setPositiveButton("OK", null).show();
             return;
         }
         d.setTitle("Connect to your Mac?")
-                .setMessage("This phone's notifications and calls will show on the Mac whose code you just scanned. If you didn't scan a code, tap Cancel.")
+                .setMessage("This phone's notifications and calls will show on the Mac whose code you just scanned, and files can go both ways. If you didn't scan a code, tap Cancel.")
                 .setNegativeButton("Cancel", null)
-                .setPositiveButton("Connect", (x, w) -> { p.save(this); NoteService.resync(); shown = ""; tick(); })
+                .setPositiveButton("Connect", (x, w) -> { p.save(this); Mac.forget(); Link.macName = ""; NoteService.resync(); stack.clear(); tab = 0; page = null; build(); })
                 .show();
     }
 
-    private boolean notes() {
-        String on = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
-        return on != null && on.contains(getPackageName() + "/");
-    }
-    private boolean calls() {
-        return checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
-                && checkSelfPermission(Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED;
-    }
-    private boolean battery() { return ((PowerManager) getSystemService(POWER_SERVICE)).isIgnoringBatteryOptimizations(getPackageName()); }
-    private boolean told() { return Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED; }
-    private boolean overlay() { return Settings.canDrawOverlays(this); }
+    void disconnect() { Pairing.forget(this); Mac.forget(); Link.macName = ""; NoteService.resync(); stack.clear(); tab = 0; page = null; build(); }
 
-    private void tick() {
-        ui.removeCallbacksAndMessages(null);
-        boolean paired = Pairing.load(this) != null;
-        String now = paired + " " + notes() + calls() + battery() + overlay() + told() + Link.status + Link.macName;
-        if (!now.equals(shown)) { shown = now; draw(paired); }
-        ui.postDelayed(this::tick, 1000);
+    void ringMac() {
+        if (Link.status != Link.Status.CONNECTED && !Mac.ringing) { ClipActivity.say(this, "Your Mac isn't reachable, so it can't make a sound."); return; }
+        Mac.ring(!Mac.ringing);
+        if (Mac.ringing) ClipActivity.say(this, "Your Mac is ringing");
     }
 
-    private void draw(boolean paired) {
-        page.removeAllViews();
-        page.addView(text("MyNotch", 30, TEXT, true));
-        if (!paired) {
-            page.addView(gap(10));
-            page.addView(text("Your calls and messages, in your Mac's notch.", 17, TEXT, false));
-            page.addView(gap(28));
-            page.addView(text("Connect your Mac", 20, TEXT, true));
-            page.addView(gap(6));
-            page.addView(text("On the Mac, hover the notch and open the Phone tab. Scan the code there with this phone's camera.", 16, MUTED, false));
-            return;
+    // MARK: Picking
+
+    void pickPhotos() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            Intent i = new Intent(MediaStore.ACTION_PICK_IMAGES).putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, Math.min(100, MediaStore.getPickImagesMaxLimit()));
+            try { startActivityForResult(i, PICK); return; } catch (ActivityNotFoundException ignored) { }
         }
-        page.addView(gap(6));
-        page.addView(status());
-        page.addView(gap(24));
-
-        step("Notifications", notes() ? "Your Mac shows what arrives, even on Do Not Disturb." : "Let MyNotch read notifications so your Mac can show them.",
-                notes(), "Allow", this::askNotes);
-        if (!notes() && Build.VERSION.SDK_INT >= 33) {
-            page.addView(text("If Android says \"Restricted setting\": open App info, tap ⋮ at the top right, choose \"Allow restricted settings\", then come back and tap Allow again.", 14, MUTED, false));
-            page.addView(gap(8));
-            page.addView(button("Open App info", false, () -> open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, self()))));
-            page.addView(gap(14));
-        }
-        step("Calls", calls() ? "Answer and decline from the notch." : "See who's calling, and answer or decline from the Mac.",
-                calls(), "Allow", this::askCalls);
-        step("Stay connected", battery() ? "Android won't put the link to sleep." : "Stops Android from cutting the link when the phone is idle.",
-                battery(), "Allow", () -> open(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, self())));
-        step("WhatsApp and other app calls (optional)", overlay() ? "Their call screen can open when you answer on the Mac."
-                        : "Android needs \"Display over other apps\" to open their call screen when you answer on the Mac.",
-                overlay(), "Allow", () -> open(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, self())));
-
-        step("Files from your Mac (optional)", told() ? "They land in Downloads › MyNotch, and you get told." : "They land in Downloads › MyNotch. Allow this to get told when one arrives.",
-                told(), "Allow", () -> ask("askedNotify", Manifest.permission.POST_NOTIFICATIONS));
-
-        page.addView(gap(12));
-        page.addView(text("Send anything to your Mac", 20, TEXT, true));
-        page.addView(gap(6));
-        page.addView(text("In Photos, Files or any app, tap Share and pick MyNotch. Videos, photos, PDFs, links and text all work, up to 2 GB each. Or select text anywhere and pick Send to Mac.", 16, MUTED, false));
-        page.addView(gap(28));
-        page.addView(button("Disconnect this Mac", false, () -> new AlertDialog.Builder(this)
-                .setTitle("Disconnect this Mac?").setMessage("Notifications and calls stop showing there. Scan the code again to reconnect.")
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Disconnect", (d, w) -> { Pairing.forget(this); NoteService.resync(); }).show()));
+        pick(new Intent(Intent.ACTION_GET_CONTENT).setType("*/*").putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*"}));
     }
 
-    private View status() {
-        String s;
-        int c = MUTED;
-        if (!notes()) s = "Finish the steps below to connect.";
-        else switch (Link.status) {
-            case CONNECTED: s = "Connected to " + Link.macName; c = GREEN; break;
-            case REJECTED: s = "The Mac forgot this phone. Scan its code again."; c = 0xFFFFB547; break;
-            default: s = "Looking for your Mac. Keep it on this phone's hotspot or the same Wi-Fi.";
-        }
-        return text(s, 16, c, false);
+    void pickFiles() { pick(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")); }
+
+    private void pick(Intent i) {
+        try { startActivityForResult(i.addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), PICK); }
+        catch (ActivityNotFoundException e) { ClipActivity.say(this, "This phone has no file picker."); }
     }
 
-    private void askNotes() {
-        ComponentName me = new ComponentName(this, NoteService.class);
-        if (Build.VERSION.SDK_INT >= 30) {
-            Intent i = new Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS)
-                    .putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, me.flattenToString());
-            if (open(i)) return;
-        }
-        open(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+    @Override protected void onActivityResult(int code, int result, Intent i) {
+        super.onActivityResult(code, result, i);
+        if (code != PICK || result != RESULT_OK || i == null) return;
+        List<Uri> l = new ArrayList<>();
+        ClipData c = i.getClipData();
+        for (int n = 0; c != null && n < c.getItemCount(); n++) if (c.getItemAt(n).getUri() != null) l.add(c.getItemAt(n).getUri());
+        if (l.isEmpty() && i.getData() != null) l.add(i.getData());
+        SendService.send(this, l);
     }
 
-    private void askCalls() { ask("askedCalls", Manifest.permission.READ_PHONE_STATE, Manifest.permission.ANSWER_PHONE_CALLS); }
-
-    private void ask(String memo, String... permissions) {
-        boolean again = Pairing.prefs(this).getBoolean(memo, false);
-        for (String p : permissions) if (shouldShowRequestPermissionRationale(p)) again = false;
-        if (again) open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, self()));      // Android won't ask twice
-        else requestPermissions(permissions, 1);
-        Pairing.prefs(this).edit().putBoolean(memo, true).apply();
-    }
-
-    private Uri self() { return Uri.fromParts("package", getPackageName(), null); }
-
-    private boolean open(Intent i) {
-        try { startActivity(i); return true; } catch (ActivityNotFoundException | SecurityException e) { return false; }
-    }
-
-    // Small view helpers.
-
-    private void step(String title, String body, boolean done, String label, Runnable action) {
-        LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(18), dp(16), dp(14), dp(16));
-        row.setBackground(round(CARD, 18));
-        LinearLayout words = new LinearLayout(this);
-        words.setOrientation(LinearLayout.VERTICAL);
-        words.addView(text(title, 17, TEXT, true));
-        words.addView(text(body, 14, MUTED, false));
-        row.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
-        View end = done ? text("✓", 20, GREEN, true) : button(label, true, action);
-        if (done) end.setContentDescription("Done");
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
-        p.leftMargin = dp(12);
-        row.addView(end, p);
-        page.addView(row, new LinearLayout.LayoutParams(-1, -2));
-        page.addView(gap(10));
-    }
-
-    private TextView text(String s, int sp, int color, boolean bold) {
-        TextView t = new TextView(this);
-        t.setText(s);
-        t.setTextSize(sp);
-        t.setTextColor(color);
-        t.setLineSpacing(0, 1.12f);
-        if (bold) t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        return t;
-    }
-
-    private Button button(String s, boolean prominent, Runnable action) {
-        Button b = new Button(this);
-        b.setText(s);
-        b.setAllCaps(false);
-        b.setTextSize(15);
-        b.setTextColor(prominent ? Color.BLACK : TEXT);
-        b.setBackground(round(prominent ? CORAL : 0xFF2C2C2E, 24));
-        b.setStateListAnimator(null);
-        b.setMinHeight(dp(48));
-        b.setMinimumHeight(dp(48));
-        b.setPadding(dp(20), 0, dp(20), 0);
-        b.setLayoutParams(new LinearLayout.LayoutParams(-2, dp(48)));
-        b.setOnClickListener(v -> action.run());
-        return b;
-    }
-
-    private View gap(int h) { View v = new View(this); v.setLayoutParams(new LinearLayout.LayoutParams(1, dp(h))); return v; }
-    private GradientDrawable round(int color, int r) { GradientDrawable d = new GradientDrawable(); d.setColor(color); d.setCornerRadius(dp(r)); return d; }
-    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+    @Override public void onRequestPermissionsResult(int r, String[] p, int[] g) { super.onRequestPermissionsResult(r, p, g); checkCaps(); }
 }

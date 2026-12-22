@@ -3,7 +3,7 @@ import AppKit
 
 struct SettingsRootView: View {
     enum Section: String, CaseIterable, Identifiable {
-        case general = "General", appearance = "Appearance", tools = "Tools", live = "Live Activities",
+        case general = "General", appearance = "Appearance", tools = "Tools", phone = "Phone", live = "Live Activities",
              ai = "AI Usage", apps = "Apps & Pins", clipboard = "Clipboard & Shelf", timers = "Timers & Weather",
              integrations = "Automation", about = "About"
         var id: String { rawValue }
@@ -12,6 +12,7 @@ struct SettingsRootView: View {
             case .general: "gearshape.fill"
             case .appearance: "paintpalette.fill"
             case .tools: "square.grid.3x2.fill"
+            case .phone: "iphone"
             case .live: "capsule.fill"
             case .ai: "sparkle"
             case .apps: "app.badge.fill"
@@ -26,6 +27,7 @@ struct SettingsRootView: View {
             case .general: .gray
             case .appearance: .pink
             case .tools: .blue
+            case .phone: Color(hex: 0x2FA856)
             case .live: .purple
             case .ai: .claude
             case .apps: .indigo
@@ -37,7 +39,11 @@ struct SettingsRootView: View {
         }
     }
 
-    @State private var section: Section = .general
+    private static var start = Section.general
+    @State private var section = SettingsRootView.start
+
+    /// Opens the window on one page, whether it's already up or not.
+    static func open(_ s: Section) { start = s; NotificationCenter.default.post(name: .openSettings, object: s) }
 
     var body: some View {
         NavigationSplitView {
@@ -57,6 +63,7 @@ struct SettingsRootView: View {
                 case .general: GeneralSettings()
                 case .appearance: AppearanceSettings()
                 case .tools: ToolsSettings()
+                case .phone: PhoneSettings()
                 case .live: LiveSettings()
                 case .ai: AISettings()
                 case .apps: AppsSettings()
@@ -69,6 +76,7 @@ struct SettingsRootView: View {
             .formStyle(.grouped)
             .navigationTitle(section.rawValue)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .openSettings)) { if let s = $0.object as? Section { section = s } }
     }
 }
 
@@ -188,6 +196,68 @@ private struct ToolsSettings: View {
         }
     }
     private var order: [ToolKind] { s.toolOrder + ToolKind.allCases.filter { !s.toolOrder.contains($0) } }
+}
+
+struct PhoneSettings: View {
+    @Bindable var s = AppSettings.shared
+    @Bindable var link = PhoneLink.shared
+    private var ringer: Ringer { .shared }
+    @State private var badSong = false
+
+    var body: some View {
+        Form {
+            Section("When someone calls") {
+                Toggle("Show calls in the notch", isOn: $s.phoneCalls)
+                Toggle("Ring on this Mac", isOn: $s.callSound).disabled(!s.phoneCalls)
+                if s.phoneCalls, s.callSound {
+                    LabeledContent("Ringtone") {
+                        HStack(spacing: 8) {
+                            Picker("Ringtone", selection: $s.callTone) {
+                                if let n = ringer.songName { Text(n).tag(Ringer.song); Divider() }
+                                ForEach(Ringer.names, id: \.self) { Text($0).tag($0) }
+                            }
+                            .labelsHidden().fixedSize()
+                            Button(ringer.previewing ? "Stop" : "Play", systemImage: ringer.previewing ? "stop.fill" : "play.fill") { ringer.previewing ? ringer.stopPreview() : ringer.preview() }
+                                .labelStyle(.iconOnly).help(ringer.previewing ? "Stop" : "Play it")
+                            Button("Choose a Song…", action: chooseSong)
+                        }
+                    }
+                    LabeledContent("Volume") { Slider(value: $s.callVolume, in: 0.05...1) { Text("Ringtone volume") }.labelsHidden().frame(width: 200) }
+                    if badSong { Text("macOS can't play that file. Try an MP3, M4A, AAC or WAV.").font(.caption).foregroundStyle(.red) }
+                    if !s.playSounds { Text("All MyNotch sounds are off in General, so this stays silent too.").font(.caption).foregroundStyle(.orange) }
+                }
+                Toggle("Pause music while it rings and during the call", isOn: $s.callPauseMusic)
+                Text("Only this Mac rings. You talk on the phone or its headset.").font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Decline with a text") {
+                ForEach(s.declineTexts.indices, id: \.self) { i in
+                    TextField("Message \(i + 1)", text: Binding(get: { i < s.declineTexts.count ? s.declineTexts[i] : "" }, set: { if i < s.declineTexts.count { s.declineTexts[i] = $0 } }))
+                }
+                Text("In the open notch, the message button next to Decline sends one of these from your phone.").font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Messages") {
+                Toggle("Alert me in the notch", isOn: $link.alertsOn)
+                Toggle("Show message text in alerts", isOn: $link.showText)
+                Toggle("Tell me when the phone's battery is low or full", isOn: $s.phoneBattery)
+                Text("Choose what each app may do in the notch: Phone tab, Apps.").font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Clipboard") {
+                Toggle("Copy on this Mac, paste on the phone", isOn: $s.phoneAutoClip)
+                Text("Every text you copy also goes to the phone's clipboard. Passwords from password managers are skipped.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .onChange(of: s.callTone) { _, _ in if ringer.previewing { ringer.preview() } }
+        .onDisappear { ringer.stopPreview() }
+    }
+
+    private func chooseSong() {
+        let p = NSOpenPanel()
+        p.allowedContentTypes = [.audio]
+        p.message = "Pick the song that plays when someone calls."
+        guard p.runModal() == .OK, let u = p.url else { return }
+        badSong = !ringer.useSong(u)
+        if !badSong { s.callTone = Ringer.song; ringer.preview() }
+    }
 }
 
 private struct LiveSettings: View {

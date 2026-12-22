@@ -1,222 +1,112 @@
 package com.vinay.mynotch.phone;
 
 import android.app.Activity;
-import android.content.ContentResolver;
 import android.content.Intent;
-import android.content.SharedPreferences;
-import android.content.res.AssetFileDescriptor;
-import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
-import android.os.PowerManager;
-import android.os.SystemClock;
-import android.provider.OpenableColumns;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
 import android.view.WindowManager;
-import android.webkit.MimeTypeMap;
-import android.widget.Button;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.TextView;
-import java.io.ByteArrayInputStream;
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.ConnectException;
-import java.net.HttpURLConnection;
-import java.net.SocketTimeoutException;
-import java.net.URL;
-import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
-/** Share → MyNotch: streams files to the Mac's Shelf, or text to its clipboard. */
+/** Share → MyNotch, or Send to Mac on selected text. A small sheet; closing it doesn't stop anything. */
 public final class ShareActivity extends Activity {
-    private TextView label;
-    private ProgressBar bar;
-    private Button button;
-    private volatile boolean cancelled, finished, stalled;
-    private volatile long movedAt;
-    private volatile HttpURLConnection current;
-
-    @Override protected void onCreate(Bundle b) {
-        super.onCreate(b);
-        int p = Math.round(24 * getResources().getDisplayMetrics().density);
-        LinearLayout v = new LinearLayout(this);
-        v.setOrientation(LinearLayout.VERTICAL);
-        v.setPadding(p, p, p, p / 2);
-        label = new TextView(this);
-        label.setTextSize(17);
-        bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        bar.setMax(1000);
-        button = new Button(this, null, android.R.attr.borderlessButtonStyle);
-        button.setText("Cancel");
-        button.setAllCaps(false);
-        button.setOnClickListener(x -> finish());
-        v.addView(label, new LinearLayout.LayoutParams(-1, -2));
-        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-1, -2);
-        bp.topMargin = p / 2;
-        v.addView(bar, bp);
-        v.addView(button, new LinearLayout.LayoutParams(-2, -2));
-        setContentView(v);
-        getWindow().setLayout(-1, -2);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-
-        Pairing pair = Pairing.load(this);
-        if (pair == null) { fail("Connect this phone first: open the Phone tab in MyNotch on your Mac and scan the code."); return; }
-        label.setText("Sending to your Mac");
-        new Thread(() -> {
-            // The screen may go off during a long video; the upload shouldn't.
-            PowerManager.WakeLock lock = getSystemService(PowerManager.class).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mynotch:share");
-            lock.acquire(60 * 60_000L);
-            try { sendAll(pair); } finally { lock.release(); }
-        }, "mynotch-share").start();
-        label.postDelayed(this::watch, 5000);
-    }
-
-    /** Android never times out a stuck upload by itself, for instance when the Mac's lid closes halfway. */
-    private void watch() {
-        if (cancelled || finished) return;
-        HttpURLConnection c = current;
-        if (c != null && SystemClock.elapsedRealtime() - movedAt > 30_000) { stalled = true; new Thread(c::disconnect).start(); }
-        label.postDelayed(this::watch, 5000);
-    }
-
-    @Override protected void onDestroy() {
-        cancelled = true;
-        HttpURLConnection c = current;
-        if (c != null) new Thread(c::disconnect).start();
-        super.onDestroy();
-    }
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final Set<String> before = new HashSet<>();
+    private Ui ui;
+    private MiniNotch mac;
+    private TextView label, cancel, done;
+    private int count;
 
     @SuppressWarnings("deprecation")
-    private void sendAll(Pairing pair) {
-        try {
-            Intent i = getIntent();
-            List<Uri> files = new ArrayList<>();
-            if (Intent.ACTION_SEND_MULTIPLE.equals(i.getAction())) {
-                List<Uri> l = i.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-                if (l != null) files.addAll(l);
-            } else if (i.getParcelableExtra(Intent.EXTRA_STREAM) != null) files = Collections.singletonList(i.getParcelableExtra(Intent.EXTRA_STREAM));
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        ui = new Ui(this);
+        LinearLayout v = ui.column();
+        v.setBackground(ui.round(ui.dark ? 0xFF1C1C20 : 0xFFFFFFFF, 32));
+        v.setPadding(ui.dp(16), ui.dp(16), ui.dp(16), ui.dp(16));
+        mac = new MiniNotch(this, ui, false);
+        v.addView(mac, new LinearLayout.LayoutParams(-1, -2));
+        label = ui.text("", 17, ui.text, true);
+        label.setPadding(ui.dp(4), 0, ui.dp(4), 0);
+        v.addView(label, ui.below(16));
+        LinearLayout ends = ui.row();
+        cancel = ui.button("Cancel", false, this::cancel);
+        done = ui.button("Hide", true, this::finish);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, ui.dp(48), 1);
+        p.rightMargin = ui.dp(10);
+        ends.addView(cancel, p);
+        ends.addView(done, new LinearLayout.LayoutParams(0, ui.dp(48), 1));
+        v.addView(ends, ui.below(16));
+        setContentView(v);
+        getWindow().setLayout(-1, -2);
+        getWindow().setGravity(Gravity.BOTTOM);
+        WindowManager.LayoutParams at = getWindow().getAttributes();
+        at.horizontalMargin = 0;
+        at.y = ui.dp(12);
+        getWindow().setAttributes(at);
 
-            CharSequence text = i.getCharSequenceExtra(Intent.ACTION_PROCESS_TEXT.equals(i.getAction()) ? Intent.EXTRA_PROCESS_TEXT : Intent.EXTRA_TEXT);
-            if (files.isEmpty()) {
-                if (text == null || text.length() == 0) { fail("There was nothing to send."); return; }
-                byte[] d = text.toString().getBytes(StandardCharsets.UTF_8);
-                upload(pair, "text", () -> new ByteArrayInputStream(d), d.length, "Copying to your Mac");
-                done("Copied to your Mac's clipboard");
-                return;
-            }
-            for (int n = 0; n < files.size(); n++) sendFile(pair, files.get(n), files.size() == 1 ? "" : " (" + (n + 1) + " of " + files.size() + ")");
-            done(files.size() == 1 ? "On your Mac's Shelf" : files.size() + " files on your Mac's Shelf");
-        } catch (ConnectException | SocketTimeoutException e) {
-            fail("Can't reach your Mac. Check that it's awake and on this phone's hotspot or the same Wi-Fi.");
-        } catch (Exception e) {
-            if (stalled) fail("Your Mac stopped responding. Check that it's awake, then share again.");
-            else fail("Sending stopped: " + (e.getMessage() == null ? "unknown problem" : e.getMessage()));
+        if (Pairing.load(this) == null) { end("Connect this phone first: open the Phone tab in MyNotch on your Mac and scan the code.", false); return; }
+        Intent i = getIntent();
+        List<Uri> files = new ArrayList<>();
+        if (Intent.ACTION_SEND_MULTIPLE.equals(i.getAction())) { List<Uri> l = i.getParcelableArrayListExtra(Intent.EXTRA_STREAM); if (l != null) files.addAll(l); }
+        else if (i.getParcelableExtra(Intent.EXTRA_STREAM) != null) files.add(i.getParcelableExtra(Intent.EXTRA_STREAM));
+        files.removeIf(u -> u == null);
+        CharSequence text = i.getCharSequenceExtra(Intent.ACTION_PROCESS_TEXT.equals(i.getAction()) ? Intent.EXTRA_PROCESS_TEXT : Intent.EXTRA_TEXT);
+        if (files.isEmpty()) { sendText(text == null ? "" : text.toString()); return; }
+
+        count = files.size();
+        for (Transfers.Item t : Transfers.all(this)) before.add(t.id);
+        label.setText(count == 1 ? "Sending to your Mac" : "Sending " + count + " files to your Mac");
+        // Turning the phone recreates this screen; the files are already on their way.
+        if (b == null) try { SendService.send(this, files); } catch (RuntimeException e) { end("That app didn't share a readable file.", false); return; }
+        tick();
+    }
+
+    private void sendText(String s) {
+        Ui.show(cancel, false);
+        label.setText("Copying to your Mac");
+        mac.say("Your Mac", "", "Text", "Sending", MiniNotch.NONE, -1, true);
+        new Thread(() -> {
+            String problem = null;
+            try { Sender.text(getApplicationContext(), s); } catch (Exception e) { problem = Sender.explain(e); }
+            String p = problem;
+            runOnUiThread(() -> { if (!isDestroyed()) end(p == null ? "On your Mac's clipboard" : p, p == null); });
+        }).start();
+    }
+
+    private List<Transfers.Item> mine() { List<Transfers.Item> l = Transfers.all(this); l.removeIf(t -> !t.out || before.contains(t.id)); return l; }
+
+    private void cancel() { for (Transfers.Item t : mine()) if (t.active()) Sender.cancel(t); finish(); }
+
+    private void tick() {
+        if (isDestroyed()) return;
+        List<Transfers.Item> l = mine();
+        int over = 0, ok = 0;
+        String why = "";
+        for (Transfers.Item t : l) { if (!t.active()) over++; if (t.state == Transfers.DONE) ok++; if (t.state == Transfers.FAILED) why = t.why; }
+        if (l.size() >= Math.min(count, 100) && over == l.size()) {
+            if (ok == l.size()) end(ok == 1 ? "On your Mac's Shelf" : ok + " files on your Mac's Shelf", true);
+            else end(l.size() == 1 ? (why.isEmpty() ? "Cancelled" : why) : ok + " of " + l.size() + " sent. " + why, false);
+            return;
         }
+        Home.say(this, mac);
+        main.postDelayed(this::tick, 150);
     }
 
-    private interface Source { InputStream open() throws IOException; }
-
-    private void sendFile(Pairing pair, Uri u, String count) throws IOException {
-        // Another app could hand us a file:// path into our own storage; only accept shared content.
-        if (!ContentResolver.SCHEME_CONTENT.equals(u.getScheme())) throw new IOException("that app didn't share a readable file");
-        ContentResolver r = getContentResolver();
-        String name = null;
-        long size = -1;
-        try (Cursor c = r.query(u, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
-            if (c != null && c.moveToFirst()) name = c.getString(0);
-        } catch (RuntimeException ignored) { }
-        try (AssetFileDescriptor f = r.openAssetFileDescriptor(u, "r")) { if (f != null) size = f.getLength(); }
-        if (name == null || name.isEmpty()) {
-            String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(r.getType(u));
-            name = "From phone" + (ext == null ? "" : "." + ext);
-        }
-        String path = "file?name=" + URLEncoder.encode(name, "UTF-8"), title = "Sending " + name + count;
-        if (size == 0) throw new IOException(name + " is empty");
-        if (size > 0) { upload(pair, path, () -> r.openInputStream(u), size, title); return; }
-        // Size unknown (some cloud files): the Mac needs it up front, so spool to disk first.
-        File tmp = File.createTempFile("share", null, getCacheDir());
-        try {
-            try (InputStream in = r.openInputStream(u); OutputStream o = new FileOutputStream(tmp)) { copy(in, o, -1, title); }
-            if (tmp.length() == 0) throw new IOException(name + " is empty");
-            upload(pair, path, () -> new FileInputStream(tmp), tmp.length(), title);
-        } finally { tmp.delete(); }
+    private void end(String s, boolean ok) {
+        label.setText(s);
+        mac.say("Your Mac", s, ok ? "Received" : "Not sent", "", ok ? MiniNotch.GOOD : MiniNotch.WAIT, -1, ok);
+        Ui.show(cancel, false);
+        done.setText(ok ? "Done" : "Close");
+        if (ok) main.postDelayed(this::finish, 1500);
     }
 
-    private void upload(Pairing pair, String path, Source src, long size, String title) throws IOException {
-        if (size > 2_000_000_000L) throw new IOException("files can be 2 GB at most");
-        SharedPreferences s = Pairing.prefs(this);
-        if (s.getString("ip", null) == null) Link.lookUp(this);
-        try { attempt(s, pair, path, src, size, title); }
-        catch (ConnectException | SocketTimeoutException e) {
-            if (!Link.lookUp(this)) throw e;
-            attempt(s, pair, path, src, size, title);
-        }
-    }
-
-    private void attempt(SharedPreferences s, Pairing pair, String path, Source src, long size, String title) throws IOException {
-        String ip = s.getString("ip", null);
-        if (ip == null) throw new ConnectException();
-        HttpURLConnection c = (HttpURLConnection) new URL("http://" + ip + ":" + s.getInt("port", 51515) + "/d/" + pair.token + "/" + path).openConnection();
-        current = c;
-        movedAt = SystemClock.elapsedRealtime();
-        try {
-            c.setConnectTimeout(5000);
-            c.setReadTimeout(60000);
-            c.setRequestMethod("POST");
-            c.setDoOutput(true);
-            c.setFixedLengthStreamingMode(size);
-            try (InputStream in = src.open(); OutputStream o = c.getOutputStream()) { copy(in, o, size, title); }
-            catch (IOException e) {
-                // The Mac hangs up early when it refuses a file; its reason may still be readable.
-                int code = -1;
-                if (!stalled && !cancelled) try { code = c.getResponseCode(); } catch (IOException ignored) { }
-                if (code == 507) throw new IOException("your Mac's disk is full");
-                throw e;
-            }
-            int code = c.getResponseCode();
-            if (code == 404) throw new IOException("the Mac forgot this phone, scan its code again");
-            if (code == 507) throw new IOException("the Mac's disk is full");
-            if (code != 200) throw new IOException("the Mac answered " + code);
-        } finally { current = null; c.disconnect(); }
-    }
-
-    private void copy(InputStream in, OutputStream o, long size, String title) throws IOException {
-        byte[] buf = new byte[256 * 1024];
-        long sent = 0, shownAt = 0;
-        for (int n; (n = in.read(buf)) > 0; ) {
-            if (cancelled) throw new IOException("cancelled");
-            o.write(buf, 0, n);
-            sent += n;
-            movedAt = SystemClock.elapsedRealtime();
-            if (size < 0 && sent > 2_000_000_000L) throw new IOException("files can be 2 GB at most");
-            long now = System.currentTimeMillis();
-            if (now - shownAt < 100) continue;
-            shownAt = now;
-            int part = size > 0 ? (int) (sent * 1000 / size) : 0;
-            runOnUiThread(() -> { label.setText(title); bar.setIndeterminate(size <= 0); bar.setProgress(part); });
-        }
-    }
-
-    private void done(String s) {
-        finished = true;
-        runOnUiThread(() -> {
-            label.setText(s);
-            bar.setIndeterminate(false);
-            bar.setProgress(1000);
-            button.setText("Done");
-            label.postDelayed(this::finish, 1400);
-        });
-    }
-
-    private void fail(String s) {
-        finished = true;
-        runOnUiThread(() -> { label.setText(s); bar.setVisibility(android.view.View.GONE); button.setText("Close"); });
-    }
+    @Override protected void onDestroy() { main.removeCallbacksAndMessages(null); super.onDestroy(); }
 }
