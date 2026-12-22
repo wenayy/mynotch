@@ -4,7 +4,7 @@ import Observation
 
 /// What the closed notch shows in its "wings".
 enum LiveActivity: Equatable {
-    case none, media, agent, timer, charging, hud, ticker, usage
+    case none, media, agent, timer, charging, hud, ticker, usage, call
 
     var wing: CGFloat {
         switch self {
@@ -16,6 +16,7 @@ enum LiveActivity: Equatable {
         case .hud: 60
         case .ticker: 130
         case .usage: 34
+        case .call: CallRow.wing
         }
     }
 }
@@ -32,7 +33,9 @@ final class NotchViewModel {
     var fileDragging = false
     /// Which drop zone (0 Shelf, 1 Convert, 2 AirDrop) the pointer is over while dragging files.
     var dragZone: Int?
-    var hidden = false
+    /// Set while another app is full screen. A phone call still shows: missing it is worse.
+    var hiddenByFullscreen = false
+    var hidden: Bool { hiddenByFullscreen && PhoneLink.shared.call == nil }
     /// Keeps the notch open while typing (quick jot) even if the pointer wanders off.
     var holdOpen = false
     var currentTool: ToolKind
@@ -67,6 +70,7 @@ final class NotchViewModel {
     }
 
     var activity: LiveActivity {
+        if PhoneLink.shared.call != nil { return .call }
         if HUDService.shared.current != nil { return .hud }
         if settings.liveCharging, SystemStats.shared.chargingBanner { return .charging }
         if settings.liveTimer, TimerEngine.shared.primary != nil { return .timer }
@@ -91,20 +95,14 @@ final class NotchViewModel {
     }
 
     var peek: Peek? {
-        guard !isOpen, !hidden else { return nil }
+        guard !isOpen, !hidden, PhoneLink.shared.call?.state != .ringing else { return nil }   // nothing covers a ringing call
         return PeekCenter.shared.current
     }
 
-    /// Dynamic-Island style: the notch just grows sideways (icon left, short label right).
-    /// Hovering it expands downward with the full title and detail.
+    /// Alerts stay in the notch's own row and only grow sideways; hovering adds one line of detail.
     var peekSize: CGSize {
         guard let peek = PeekCenter.shared.current else { return closedSize }
-        if hovering {
-            return CGSize(width: min(max(notchSize.width + 200, 420), openSize.width - 140), height: notchSize.height + 40)
-        }
-        let label = (peek.label as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12.5, weight: .semibold)]).width
-        let wing = max(46, label + 22)
-        return CGSize(width: notchSize.width + wing * 2, height: notchSize.height)
+        return PeekMetrics.size(peek, notch: notchSize, expanded: hovering)
     }
 
     var shapeSize: CGSize {
@@ -168,6 +166,14 @@ final class NotchViewModel {
             if isOpen && !inOpen && !pinned {
                 close()
             } else if !isOpen && inClosed {
+                if peek == nil, let call = PhoneLink.shared.call {
+                    switch CallRow.button(at: closedHotRect.maxX - 6 - p.x, ringing: call.state == .ringing) {
+                    case .accept: PhoneLink.shared.answer()
+                    case .decline: PhoneLink.shared.declineOrHangUp()
+                    case nil: open(tool: .phone)
+                    }
+                    break
+                }
                 // Clicking always opens (in hover mode it just skips the delay).
                 if let peek, let tool = peek.tool {
                     PeekCenter.shared.dismiss()
@@ -211,7 +217,7 @@ final class NotchViewModel {
         if inClosed != hovering {
             withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) { hovering = inClosed }
         }
-        if inClosed && settings.openTrigger == .hover && peek == nil {   // hovering an alert expands it instead
+        if inClosed && settings.openTrigger == .hover && peek == nil && activity != .call {   // hovering an alert expands it; a call keeps its buttons
             scheduleOpen()
         } else if !inClosed {
             cancelOpen()

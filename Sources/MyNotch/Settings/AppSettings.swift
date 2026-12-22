@@ -5,7 +5,7 @@ import Observation
 // MARK: - Tools
 
 enum ToolKind: String, CaseIterable, Codable, Identifiable {
-    case home, ai, apps, stats, shelf, convert, clipboard, notes, timers, media, weather, links, calendar, units, sounds, camera
+    case home, ai, apps, stats, shelf, phone, convert, clipboard, notes, timers, media, weather, links, calendar, units, sounds, camera
 
     var id: String { rawValue }
 
@@ -27,6 +27,7 @@ enum ToolKind: String, CaseIterable, Codable, Identifiable {
         case .units: "Converter"
         case .sounds: "Ambient Sounds"
         case .camera: "Mirror"
+        case .phone: "Phone"
         }
     }
 
@@ -48,6 +49,7 @@ enum ToolKind: String, CaseIterable, Codable, Identifiable {
         case .units: "arrow.left.arrow.right"
         case .sounds: "waveform"
         case .camera: "camera.fill"
+        case .phone: "iphone.gen3"
         }
     }
 
@@ -69,10 +71,11 @@ enum ToolKind: String, CaseIterable, Codable, Identifiable {
         case .units: "Convert length, weight, temperature, data, currency and more."
         case .sounds: "Generated rain, waves, fire, wind and noise you can layer."
         case .camera: "A quick camera mirror. Only on while you're looking at it."
+        case .phone: "Your Android phone's calls and notifications: answer, reply and choose what alerts you."
         }
     }
 
-    static let defaultEnabled: [ToolKind] = [.home, .ai, .apps, .stats, .shelf, .convert, .clipboard, .notes, .timers, .media, .weather, .links]
+    static let defaultEnabled: [ToolKind] = [.home, .ai, .apps, .stats, .shelf, .phone, .convert, .clipboard, .notes, .timers, .media, .weather, .links]
 }
 
 // MARK: - Pins (app launcher)
@@ -302,6 +305,17 @@ final class AppSettings {
         enabledTools.remove(.calendar)
         enabledTools.insert(.notes)
         enabledTools.insert(.stats)
+    }
+
+    /// v4: Phone, next to the Shelf.
+    func migratePhoneTool() {
+        let key = "migratedTools.v4"
+        guard !d.bool(forKey: key) else { return }
+        d.set(true, forKey: key)
+        enabledTools.insert(.phone)
+        var o = toolOrder.filter { $0 != .phone }
+        o.insert(.phone, at: o.firstIndex(of: .shelf).map { $0 + 1 } ?? o.count)
+        toolOrder = o
     }
 
     var visibleTools: [ToolKind] {

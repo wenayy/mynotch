@@ -40,8 +40,19 @@ Live Claude Code &amp; Codex limits, your apps, music, clipboard, shelf, file co
 - **Codex limits** through the official `codex app-server`, including free resets.
 - Tokens today, this window, messages, tool calls, 7-day trend, 14-day chart, streak heatmap, per-project breakdown.
 - **Live sessions** — see which agents are working, idle or waiting for you; click to jump to the terminal.
-- **Closed-notch live activity** — the Claude spark spins with your session % while an agent works; ✋ when it needs you.
+- **Closed-notch live activity** — the Claude spark spins with your session % while an agent works, and turns yellow when it needs you.
 - Banners when an agent **finishes**, **needs input**, or you cross **80%** of your session.
+
+### Android phone
+
+Open the **Phone** tab, scan the code with the phone's camera, install the app from the page that opens, then tap **Connect**.
+
+- **Calls** — see who's calling and answer, decline or hang up from the notch. The sound stays on the phone or its headset.
+- **Notifications** — messages pop up in the notch, the rest wait quietly in the Phone tab. Per app: Automatic, Always alert, List only or Never send.
+- **Files both ways** — on the phone, Share → MyNotch sends videos, photos, PDFs or anything else (2 GB each) to the Shelf. On the Mac, right-click a Shelf item → Send to phone.
+- Calls and notifications go directly over your hotspot or Wi-Fi, sealed with AES-256. A small Cloudflare Worker (`link/`) only stores the Mac's local address.
+
+Build the app with `./scripts/android.sh` (needs the Android SDK, no Gradle), then deploy `link/` with `npx wrangler deploy`.
 
 ### 🗂 Everything else
 
@@ -52,6 +63,7 @@ Live Claude Code &amp; Codex limits, your apps, music, clipboard, shelf, file co
 | **System** | CPU, memory, disk, network, battery health + cycles, local screen time. Warns when CPU or memory stays high |
 | **Timers** | Pomodoro, multiple countdowns, lap stopwatch, hydration reminders |
 | **Clipboard** | Grid with big previews, filters, multi-select, **Paste N into the app you were in**. Images paste into Claude Code / Codex as `[Image #N]`. Auto-cleans after 3 days |
+| **Phone** | Your Android phone's calls and notifications in the notch, even on Do Not Disturb. Answer, decline, reply, and choose per app what shows |
 | **Shelf** | Drag files onto the notch from anywhere, drag them back out later. AirDrop zone |
 | **Convert** | WebP/HEIC/PNG/JPG/… ⇄ JPG, PNG, HEIC, TIFF · images → PDF · PDF → images · merge PDFs · **DOCX, CSV, TXT, MD, RTF, HTML → PDF**. Everything lands in `Downloads/MyNotch Converted/` |
 | **Notes** | Quick-thought box + notes. Press **⌃⌥J** anywhere to jot something down |

@@ -262,18 +262,11 @@ final class ClaudeService {
                 if prev == .busy && s.status == .idle && settings.notifyAgentFinished {
                     let took = busySince[s.id].map { Date().timeIntervalSince($0) } ?? 0
                     if took > 4 {
-                        PeekCenter.shared.post(Peek(symbol: "checkmark.circle.fill", tint: .claude,
-                                                    title: "Claude finished · \(s.name)",
-                                                    subtitle: took > 0 ? "Worked for \(Fmt.duration(took))" : nil,
-                                                    tool: .ai, duration: 4.5, style: .success,
-                                                    sound: NSSound.Name("Glass"), short: took > 0 ? "Done · \(Fmt.duration(took, short: true))" : "Done"))
+                        PeekCenter.shared.post(.agentFinished(codex: false, project: s.name, took: took))
                     }
                 }
                 if s.status == .waiting && settings.notifyAgentWaiting {
-                    PeekCenter.shared.post(Peek(symbol: "hand.raised.fill", tint: .yellow,
-                                                title: "Claude needs you · \(s.name)",
-                                                subtitle: (s.waitingFor ?? "waiting").capitalized, tool: .ai,
-                                                duration: 6, style: .warning, sound: NSSound.Name("Tink"), short: "Needs you"))
+                    PeekCenter.shared.post(.claudeNeedsYou(project: s.name, reason: s.waitingFor ?? "waiting"))
                 }
             }
             previous[s.id] = s.status

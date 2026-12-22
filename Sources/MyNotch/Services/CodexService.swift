@@ -228,9 +228,7 @@ final class CodexService {
                     guard let s = self.active.first(where: { $0.id == gone }) else { continue }
                     let took = Date().timeIntervalSince(s.statusSince)
                     guard took > 4 else { continue }
-                    PeekCenter.shared.post(Peek(symbol: "checkmark.circle.fill", tint: .codex, title: "Codex finished · \(s.name)",
-                                                subtitle: "\(s.sourceLabel) · took \(Fmt.duration(took, short: true))", tool: .ai,
-                                                duration: 3.5, style: .success, short: "Codex done"))
+                    PeekCenter.shared.post(.agentFinished(codex: true, project: s.name, took: took))
                 }
                 self.wasActive = ids
                 if sessions != self.active { withAnimation { self.active = sessions } }

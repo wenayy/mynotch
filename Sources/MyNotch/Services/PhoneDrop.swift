@@ -253,6 +253,8 @@ final class PhoneDrop {
         lock.withLock { outboxSnapshot }.filter { o in o.url.map { FileManager.default.fileExists(atPath: $0.path) } ?? true }
     }
 
+    fileprivate var linkQueue: DispatchQueue { queue }
+
     fileprivate func seen() { DispatchQueue.main.async { self.lastSeen = Date() } }
 
     /// App icon as PNG on a black square (home-screen icons can't be transparent), cached per size.
@@ -319,6 +321,7 @@ private final class Client {
     private var sink: FileHandle?
     private var sinkURL: URL?
     private var textBody: Data?
+    private var isLink = false          // body is a sealed PhoneLink message, not clipboard text
     private var timer: DispatchSourceTimer?
     private var done = false
     private var counted = false
@@ -372,6 +375,16 @@ private final class Client {
         let pathAndQuery = target.split(separator: "?", maxSplits: 1)
         let path = pathAndQuery[0].split(separator: "/")
         let query = pathAndQuery.count > 1 ? String(pathAndQuery[1]) : ""
+
+        // /l – the Android app. The body authenticates itself (see PhoneLink), so no token here.
+        if path.count == 1, path[0] == "l" {
+            guard method == "POST", let len = headers["content-length"].flatMap(Int.init), len > 0 else { return respond(400, "Bad request") }
+            guard len <= PhoneLink.maxBody else { return respond(413, "Too long") }
+            isLink = true
+            textBody = Data()
+            remaining = len
+            return consume(leftover)
+        }
 
         // /d/<token>[/file|/text]
         guard path.count >= 2, path[0] == "d", owner.isValid(token: path[1]) else { return respond(404, "Not found") }
@@ -457,6 +470,14 @@ private final class Client {
             try? sink.close(); self.sink = nil
             owner?.deliver(file: url)
             sinkURL = nil
+        } else if isLink, let body = textBody {
+            let q = owner?.linkQueue
+            DispatchQueue.main.async {
+                PhoneLink.shared.handle(body) { [self] answer in        // a poll is answered up to 25 s later
+                    q?.async { if let answer { self.respondData(answer, type: "application/octet-stream") } else { self.respond(403, "Not paired") } }
+                }
+            }
+            return
         } else if let body = textBody {
             guard let text = String(data: body, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return respond(400, "Empty text") }
@@ -506,7 +527,7 @@ private final class Client {
         guard !done else { return }
         if code >= 400, sinkURL != nil { try? sink?.close(); sink = nil; try? FileManager.default.removeItem(at: sinkURL!); sinkURL = nil }
         let b = Data(body.utf8)
-        let reason = [200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed", 411: "Length Required",
+        let reason = [200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 411: "Length Required",
                       413: "Payload Too Large", 431: "Request Header Fields Too Large", 500: "Internal Server Error", 507: "Insufficient Storage"][code] ?? "Error"
         let head = "HTTP/1.1 \(code) \(reason)\r\nContent-Type: \(type)\r\nContent-Length: \(b.count)\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
         c.send(content: Data(head.utf8) + b, completion: .contentProcessed { [weak self] _ in self?.close() })

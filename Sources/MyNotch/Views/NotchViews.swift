@@ -56,7 +56,7 @@ private struct NotchBody: View {
                     insertion: .opacity.combined(with: .scale(scale: 0.94, anchor: .top)).animation(.spring(response: 0.4, dampingFraction: 0.82).delay(0.04)),
                     removal: .opacity.animation(.easeOut(duration: 0.1))))
         } else if let peek = vm.peek {
-            PeekView(peek: peek, notchHeight: vm.notchSize.height, expanded: vm.hovering)
+            PeekView(peek: peek, notch: vm.notchSize, expanded: vm.hovering)
                 .transition(.asymmetric(
                     insertion: .opacity.combined(with: .offset(y: -8)).animation(.easeOut(duration: 0.25).delay(0.14)),
                     removal: .opacity.animation(.easeIn(duration: 0.1))))
@@ -102,7 +102,9 @@ struct ClosedNotchView: View {
         let a = vm.activity
         let h = vm.notchSize.height
         Group {
-            if a == .ticker {
+            if a == .call {
+                CallRow().frame(height: h)
+            } else if a == .ticker {
                 TickerView(text: AppSettings.shared.tickerText).frame(height: h)
             } else {
                 HStack(spacing: 0) {
@@ -163,7 +165,7 @@ private struct LeftWing: View {
         case .usage:
             Ring(progress: (AIUsageCenter.shared.claude.limits?.session?.percent ?? 0) / 100, color: .claude, lineWidth: 2.5)
                 .frame(width: 13, height: 13)
-        case .none, .ticker:
+        case .none, .ticker, .call:
             EmptyView()
         }
     }
@@ -217,7 +219,7 @@ private struct RightWing: View {
         case .usage:
             Text(Fmt.percent(AIUsageCenter.shared.claude.limits?.session?.percent ?? 0))
                 .font(.rounded(11, .bold)).foregroundStyle(Color.claude)
-        case .none, .ticker:
+        case .none, .ticker, .call:
             EmptyView()
         }
     }
@@ -245,57 +247,6 @@ struct TickerView: View {
         .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.06),
                                      .init(color: .black, location: 0.94), .init(color: .clear, location: 1)],
                              startPoint: .leading, endPoint: .trailing))
-    }
-}
-
-// MARK: - Peek banner
-
-struct PeekView: View {
-    var peek: Peek
-    var notchHeight: CGFloat
-    var expanded: Bool
-
-    var body: some View {
-        VStack(spacing: 0) {
-            // Compact island row: icon | (camera notch) | label
-            HStack(spacing: 0) {
-                icon.frame(width: 20, height: 20).padding(.leading, 13)
-                Spacer(minLength: 0)
-                Text(peek.label)
-                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                    .foregroundStyle(peek.style == .standard ? .white : peek.tint)
-                    .lineLimit(1)
-                    .padding(.trailing, 14)
-                    .contentTransition(.opacity)
-            }
-            .frame(height: notchHeight)
-            if expanded {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(peek.title).font(.system(size: 11.5, weight: .semibold)).lineLimit(1)
-                    if let s = peek.subtitle {
-                        Text(s).font(.system(size: 10)).foregroundStyle(Theme.secondary).lineLimit(1)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .frame(maxHeight: .infinity)
-                .transition(.opacity)
-            }
-        }
-        .contentShape(Rectangle())
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: expanded)
-    }
-
-    @ViewBuilder private var icon: some View {
-        if let img = peek.image {
-            Image(nsImage: img).resizable().aspectRatio(contentMode: .fill)
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-        } else {
-            Image(systemName: peek.symbol)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(peek.tint)
-                .symbolEffect(.bounce, value: peek.id)
-        }
     }
 }
 
@@ -332,11 +283,22 @@ struct OpenNotchView: View {
         .onChange(of: PreviewCenter.shared.active) { _, on in if on { vm.takeKeyboard() } }
         .animation(.spring(response: 0.4, dampingFraction: 0.85), value: PreviewCenter.shared.active)
         .overlay(alignment: .bottom) {
-            if let peek = PeekCenter.shared.current {
+            if let call = PhoneLink.shared.call {
+                HStack(spacing: 12) {
+                    Text(call.name).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                    Text(call.state == .ringing ? "is calling" : call.app).font(.system(size: 11.5)).foregroundStyle(Theme.secondary)
+                    CallControls(call: call)
+                }
+                .padding(.leading, 16).padding(.trailing, 7).padding(.vertical, 6)
+                .background(Capsule().fill(Color(white: 0.13)).shadow(color: .black.opacity(0.4), radius: 8))
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.08)))
+                .padding(.bottom, 8)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if let peek = PeekCenter.shared.current {
                 HStack(spacing: 8) {
-                    Image(systemName: peek.symbol).font(.system(size: 11, weight: .bold)).foregroundStyle(peek.tint)
-                    Text(peek.title).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                    if let s = peek.subtitle { Text(s).font(.system(size: 10.5)).foregroundStyle(Theme.secondary).lineLimit(1) }
+                    PeekGlyph(peek: peek, size: 18)
+                    Text(peek.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    if let s = peek.subtitle { Text(s).font(.system(size: 11)).foregroundStyle(Theme.secondary).lineLimit(1) }
                 }
                 .padding(.horizontal, 12).padding(.vertical, 6)
                 .background(Capsule().fill(Color(white: 0.13)).shadow(color: .black.opacity(0.4), radius: 8))
@@ -433,6 +395,7 @@ private struct ToolContainer: View {
         case .units: UnitsView()
         case .sounds: SoundsView()
         case .camera: CameraView()
+        case .phone: PhoneView(vm: vm)
         }
     }
 }

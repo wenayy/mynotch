@@ -61,6 +61,8 @@ final class NotchPanel: NSPanel {
 
 struct Peek: Identifiable, Equatable {
     enum Style { case standard, success, warning, error }
+    /// What the alert's glyph draws (see PeekViews.swift). `.symbol` uses `symbol` / `image`.
+    enum Art { case symbol, spark, prompt, water }
     let id = UUID()
     var symbol: String
     var image: NSImage? = nil
@@ -71,8 +73,35 @@ struct Peek: Identifiable, Equatable {
     var duration: TimeInterval = 3.6
     var style: Style = .standard
     var sound: NSSound.Name? = nil
-    /// 1–3 words shown in the compact island ("Done · 6m"). Full title/subtitle show on hover.
+    /// Who or what, left of the camera ("Claude"). The outcome goes right of it (`short`, "Done 6m").
+    var lead: String? = nil
     var short: String? = nil
+    var art: Art = .symbol
+    /// Alerts about the same thing replace each other instead of queueing up (a chat's next message).
+    var tag: String? = nil
+
+    /// One line shown on hover: whatever the row doesn't already say.
+    var detail: String? {
+        guard lead == nil else { return subtitle }
+        return subtitle.map { "\(title) · \($0)" } ?? (title == label ? nil : title)
+    }
+
+    static func agentFinished(codex: Bool, project: String, took: TimeInterval) -> Peek {
+        let name = codex ? "Codex" : "Claude"
+        return Peek(symbol: codex ? "terminal.fill" : "asterisk", tint: codex ? .codex : .claude, title: "\(name) finished",
+                    subtitle: "\(project) · worked \(Fmt.duration(took))", tool: .ai, duration: 4.5, style: .success,
+                    sound: NSSound.Name("Glass"), lead: name, short: "Done \(Fmt.duration(took, short: true))", art: codex ? .prompt : .spark)
+    }
+
+    static func claudeNeedsYou(project: String, reason: String) -> Peek {
+        Peek(symbol: "asterisk", tint: .claude, title: "Claude needs you", subtitle: "\(project) · \(reason)", tool: .ai, duration: 6,
+             style: .warning, sound: NSSound.Name("Tink"), lead: "Claude", short: "Needs you", art: .spark)
+    }
+
+    static func water(everyMinutes m: Int) -> Peek {
+        Peek(symbol: "drop.fill", tint: Color(hex: 0x5DBBFF), title: "Time for some water", subtitle: "Reminds you every \(m) minutes",
+             duration: 5, sound: NSSound.Name("Purr"), lead: "Water", short: "Take a sip", art: .water)
+    }
 
     var label: String {
         let s = short ?? title
@@ -91,8 +120,11 @@ final class PeekCenter {
 
     func post(_ peek: Peek) {
         DispatchQueue.main.async {
-            if let s = peek.sound, AppSettings.shared.playSounds { NSSound(named: s)?.play() }
-            if self.current == nil { self.show(peek) } else {
+            let sameThing = peek.tag != nil && self.current?.tag == peek.tag
+            if let s = peek.sound, AppSettings.shared.playSounds, !sameThing { NSSound(named: s)?.play() }
+            if self.current == nil || sameThing { self.show(peek) }
+            else if let t = peek.tag, let i = self.queue.firstIndex(where: { $0.tag == t }) { self.queue[i] = peek }
+            else {
                 if self.queue.count < 4 { self.queue.append(peek) }
             }
         }
@@ -107,7 +139,13 @@ final class PeekCenter {
         }
     }
 
+    func withdraw(tag: String) {
+        queue.removeAll { $0.tag == tag }
+        if current?.tag == tag { dismiss() }
+    }
+
     private func show(_ peek: Peek) {
+        hideWork?.cancel()
         withAnimation(.spring(response: 0.42, dampingFraction: 0.76)) { current = peek }
         let w = DispatchWorkItem { [weak self] in self?.dismiss() }
         hideWork = w

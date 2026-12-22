@@ -67,9 +67,9 @@ final class NotchManager {
         FullscreenWatcher.shared.onChange = { [weak self] ids in
             self?.controllers.forEach { id, c in
                 let hide = ids.contains(id)
-                if c.vm.hidden != hide {
+                if c.vm.hiddenByFullscreen != hide {
                     if hide { c.vm.close() }
-                    withAnimation(.easeInOut(duration: 0.2)) { c.vm.hidden = hide }
+                    withAnimation(.easeInOut(duration: 0.2)) { c.vm.hiddenByFullscreen = hide }
                     c.vm.updateMouseCapture()
                 }
             }

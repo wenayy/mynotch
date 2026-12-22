@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let s = AppSettings.shared
         s.migrateNewTools()
         s.migrateLayoutV3()
+        s.migratePhoneTool()
         installMainMenu()
         manager = NotchManager()
 
@@ -141,6 +142,7 @@ enum URLRouter {
     /// mynotch://toggle                  – toggle the notch
     /// mynotch://task?state=done&title=Build&seconds=134   – task alerts from scripts / CI / hooks
     /// mynotch://peek?title=Hi&subtitle=There&symbol=star.fill
+    /// mynotch://preview?alert=water|claude|codex|waiting  – see an alert's design without waiting for it
     /// mynotch://settings
     static func handle(_ url: URL, settings: () -> Void) {
         guard url.scheme == "mynotch" else { return }
@@ -170,7 +172,8 @@ enum URLRouter {
             PeekCenter.shared.post(Peek(symbol: symbol, tint: tint, title: "\(title) \(word)",
                                         subtitle: q("subtitle") ?? secs.map { "Took \(Fmt.duration($0))" } ?? q("source"),
                                         duration: 5, style: state == "failed" ? .error : .success,
-                                        sound: NSSound.Name(state == "failed" ? "Basso" : "Glass"), short: "\(title) \(word)"))
+                                        sound: NSSound.Name(state == "failed" ? "Basso" : "Glass"), lead: title,
+                                        short: word.prefix(1).uppercased() + word.dropFirst() + (secs.map { " " + Fmt.duration($0, short: true) } ?? "")))
         case "convert":
             // mynotch://convert?file=/a.png&file=/b.heic&to=pdf&run=1
             let files = items.filter { $0.name == "file" }.compactMap { $0.value }.map { URL(fileURLWithPath: $0) }
@@ -181,6 +184,13 @@ enum URLRouter {
             store.add(files)
             NotchManager.shared?.open(tool: .convert)
             if q("run") == "1" { store.convert() }
+        case "preview":
+            switch q("alert") {
+            case "claude": PeekCenter.shared.post(.agentFinished(codex: false, project: "mynotch", took: 372))
+            case "codex": PeekCenter.shared.post(.agentFinished(codex: true, project: "mynotch", took: 95))
+            case "waiting": PeekCenter.shared.post(.claudeNeedsYou(project: "mynotch", reason: "permission to run a command"))
+            default: PeekCenter.shared.post(.water(everyMinutes: Int(AppSettings.shared.hydrationMinutes)))
+            }
         case "peek":
             PeekCenter.shared.post(Peek(symbol: q("symbol") ?? "bell.fill", tint: Theme.accent, title: q("title") ?? "Hello",
                                         subtitle: q("subtitle"), duration: Double(q("duration") ?? "") ?? 4))
@@ -222,7 +232,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         } else if let e = ai.claude.limitsError { info("Claude  ·  \(e)") }
         if let p = ai.codex.limits?.primary { info("Codex   ·  \(p.label.lowercased()) \(Fmt.percent(p.percent)) (resets \(Fmt.reset(p.resetsAt)))") }
         let busy = ai.claude.sessions.filter { $0.status != .idle }
-        for s in busy.prefix(4) { info("  \(s.status == .waiting ? "✋" : "✳︎") \(s.name) — \(s.status == .waiting ? "needs you" : "working")") }
+        for s in busy.prefix(4) { info("  \(s.name) — \(s.status == .waiting ? "needs you" : "working")") }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Open Notch", action: #selector(openNotch), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Refresh Usage", action: #selector(refresh), keyEquivalent: "r").target = self

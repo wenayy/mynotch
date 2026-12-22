@@ -219,7 +219,7 @@ private struct LiveSettings: View {
             }
             Section("Ticker") {
                 Toggle("Scroll a message across the notch", isOn: $s.tickerEnabled)
-                TextField("Message", text: $s.tickerText, prompt: Text("Ship it 🚀"))
+                TextField("Message", text: $s.tickerText, prompt: Text("Ship it"))
                 Text("Scripts can set it too: open -g \"mynotch://ticker?text=Deploying…\"").font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
         }

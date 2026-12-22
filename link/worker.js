@@ -9,9 +9,13 @@
 //                                  only the holder of the key can change that id's address.
 //   GET  /a/<id>  {ip, port, t}    current address (t = last report, ms)
 //   GET  /m/<id>                   launcher page
+//   GET  /p/<id>                   pairing page for the Android app; #<token>.<key> never leaves the phone
+//   GET  /mynotch.apk              the Android app (static file, built by scripts/android.sh)
 import ICON from "./icon.js";
 
 const ID = /^[0-9a-f]{32}$/;
+// Lets Android open /p/ links straight in the app. Fingerprint of the key that signs the APK.
+const APP = { package_name: "com.vinay.mynotch.phone", sha256_cert_fingerprints: ["38:98:91:FE:B5:F5:5F:62:DD:20:17:7E:3E:AC:B2:53:E1:EE:24:89:71:8A:01:25:57:1D:95:6C:1B:4D:44:B8"] };
 const TTL = 60 * 60 * 24 * 60; // forget a Mac that hasn't reported in 60 days
 
 async function idFor(key) {
@@ -56,6 +60,14 @@ export default {
 
     if (req.method === "GET" && p[0] === "m" && ID.test(p[1] || "") && p.length === 2) {
       return new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+    }
+
+    if (req.method === "GET" && p[0] === "p" && ID.test(p[1] || "") && p.length === 2) {
+      return new Response(PAIR, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+    }
+
+    if (req.method === "GET" && url.pathname === "/.well-known/assetlinks.json") {
+      return json([{ relation: ["delegate_permission/common.handle_all_urls"], target: { namespace: "android_app", ...APP } }]);
     }
 
     if (req.method === "GET" && url.pathname === "/icon.png") {
@@ -104,5 +116,35 @@ Add it to your Home Screen now (⋮ → Add to Home screen, or Share → Add to 
   if(first){say("MyNotch","");$('tip').style.display='block';go.style.display='inline-block';return}
   if(mins>90){say("Your Mac hasn't checked in for "+(mins>120?Math.round(mins/60)+" h":mins+" min"),"Make sure MyNotch is running with Send from your phone turned on and the Mac is on your hotspot.");go.style.display='inline-block';return}
   location.replace(target);
+})();
+</script></body></html>`;
+
+const PAIR = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000"><title>Connect to MyNotch</title><link rel="icon" type="image/png" href="/icon.png">
+<style>
+body{margin:0;background:#000;color:#f5f5f7;font:17px/1.45 system-ui,sans-serif}
+main{max-width:440px;margin:0 auto;padding:48px 24px}
+img{width:64px;height:64px;border-radius:15px}
+h1{font-size:26px;line-height:1.2;margin:20px 0 8px}
+p{color:#a1a1a6;margin:0 0 28px}
+h2{font-size:18px;margin:0 0 4px}
+section{margin:0 0 28px}section p{font-size:15px;margin:0 0 12px}
+a{display:flex;align-items:center;justify-content:center;min-height:52px;border-radius:26px;text-decoration:none;font-weight:600}
+a:focus-visible{outline:3px solid #f5f5f7;outline-offset:3px}
+.go{background:#d97757;color:#000}.get{background:#2c2c2e;color:#f5f5f7}
+</style></head><body><main>
+<img src="/icon.png" alt=""><h1 id="h">See your calls and messages in your Mac's notch</h1><p id="m">Two steps, once.</p>
+<div id="steps">
+<section><h2>1. Install the app</h2><p>Android asks you to allow installs from your browser. Then open the download.</p><a class="get" href="/mynotch.apk">Download MyNotch for Android</a></section>
+<section><h2>2. Connect</h2><p>Come back to this page after installing.</p><a class="go" id="go">Connect this phone</a></section>
+</div></main><script>
+(()=>{
+  const id=location.pathname.split('/')[2], s=location.hash.slice(1), $=x=>document.getElementById(x);
+  const stop=(h,m)=>{$('h').textContent=h;$('m').textContent=m;$('steps').remove()};
+  if(!/^[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+$/.test(s))return stop('Scan the code again','Open the Phone tab in MyNotch on your Mac and scan the code there.');
+  if(!/Android/i.test(navigator.userAgent))return stop('This needs an Android phone','iPhones do not let other apps read calls and notifications. You can still send files: use the code in the Shelf tab.');
+  // Handed only to our app, by package name, so no other app can catch the key.
+  $('go').href='intent://pair/'+id+'/'+s+'#Intent;scheme=mynotch;package=com.vinay.mynotch.phone;end';
 })();
 </script></body></html>`;

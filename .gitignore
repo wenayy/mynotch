@@ -4,3 +4,5 @@ Resources/AppIcon.iconset/
 .DS_Store
 .wrangler/
 link/.wrangler/
+link/public/mynotch.apk
+android/res/mipmap-xxxhdpi/
