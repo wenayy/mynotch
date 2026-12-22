@@ -25,6 +25,9 @@ private struct SyncedLyrics: View {
     var lines: [LyricsService.Line]
     private var np: NowPlayingService { .shared }
     @State private var current = -1
+    @State private var placed = false
+    /// You scrolled somewhere else; it comes back when you stop.
+    @State private var away = false
     @Environment(\.accessibilityReduceMotion) private var still
     /// Light up a touch early: the eye needs a moment to find the line.
     private static let lead = 0.2
@@ -39,6 +42,7 @@ private struct SyncedLyrics: View {
                         .padding(.vertical, g.size.height / 2 - 14)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .scrollDisabled(!placed)
                 .task(id: Clock(at: np.timestamp, elapsed: np.elapsed, playing: np.isPlaying, lines: lines)) { await follow(scroll) }
             }
         }
@@ -46,20 +50,40 @@ private struct SyncedLyrics: View {
 
     /// Sleeps until the next line is due instead of checking the clock all the time.
     private func follow(_ scroll: ScrollViewProxy) async {
-        var first = current < 0
+        if !placed { await place(scroll) }
         while !Task.isCancelled {
-            let now = np.position() + Self.lead
-            let i = lines.lastIndex { $0.at <= now } ?? -1
-            if i != current || first {
-                withAnimation(still || first ? nil : .spring(response: 0.5, dampingFraction: 0.86)) {
+            let (i, now) = line()
+            let reading = Date().timeIntervalSince(MouseMonitor.lastScroll) < 3
+            if i != current || (away && !reading) {
+                withAnimation(still ? nil : .spring(response: 0.5, dampingFraction: 0.86)) {
                     current = i
-                    if Date().timeIntervalSince(MouseMonitor.lastScroll) > 3 { scroll.scrollTo(max(0, i), anchor: .center) }
+                    if !reading { scroll.scrollTo(max(0, i), anchor: .center) }
                 }
-                first = false
             }
-            guard np.isPlaying, i + 1 < lines.count else { return }
-            try? await Task.sleep(for: .seconds(min(5, max(0.05, (lines[i + 1].at - now) / max(np.rate, 1)))))
+            away = reading
+            let next = np.isPlaying && i + 1 < lines.count ? (lines[i + 1].at - now) / max(np.rate, 1) : .infinity
+            guard next.isFinite || away else { return }
+            try? await Task.sleep(for: .seconds(min(away ? 1 : 5, max(0.05, next))))
         }
+    }
+
+    /// Opens at the line being sung, whatever happened just before. The swipe that opened the notch
+    /// keeps rolling for a moment, so scrolling waits until it's over.
+    private func place(_ scroll: ScrollViewProxy) async {
+        let start = Date()
+        repeat {
+            current = line().index
+            scroll.scrollTo(max(0, current), anchor: .center)
+            try? await Task.sleep(for: .milliseconds(100))
+            if Task.isCancelled { return }
+        } while -start.timeIntervalSinceNow < 0.5 || (-MouseMonitor.lastScroll.timeIntervalSinceNow < 0.15 && -start.timeIntervalSinceNow < 2.5)
+        MouseMonitor.lastScroll = .distantPast
+        placed = true
+    }
+
+    private func line() -> (index: Int, now: Double) {
+        let now = np.position() + Self.lead
+        return (lines.lastIndex { $0.at <= now } ?? -1, now)
     }
 
     private func row(_ l: LyricsService.Line) -> some View {
