@@ -110,7 +110,7 @@ The ⋯ on a notification first lists that app's own buttons (Mark as read, Mute
 | **Shelf** | Drag files onto the notch from anywhere, drag them back out later. AirDrop zone |
 | **Convert** | WebP/HEIC/PNG/JPG/… ⇄ JPG, PNG, HEIC, TIFF · images → PDF · PDF → images · merge PDFs · **DOCX, CSV, TXT, MD, RTF, HTML → PDF**. Everything lands in `Downloads/MyNotch Converted/` |
 | **Notes** | Quick-thought box + notes. Press **⌃⌥J** anywhere to jot something down |
-| **Now Playing** | Any player — Spotify, Music, YouTube in your browser — with artwork and scrubbing |
+| **Now Playing** | Any player (Spotify, Music, YouTube in your browser) with artwork, scrubbing and **live lyrics**: the current line lights up in time with the song, and clicking a line jumps to it |
 | **Weather · Search · Calendar · Converter · Sounds · Mirror** | Optional; turn them on in Settings › Tools |
 
 <p align="center"><img src="docs/convert.png" width="760" alt="Convert"></p>
@@ -163,7 +163,7 @@ open -g "mynotch://ticker?text=On%20a%20call"
 
 Found a hole? Please open an issue asking for a private contact, without the details.
 
-**On the Mac itself,** MyNotch reads the files Claude Code and Codex already keep (`~/.claude`, `~/.codex`) and calls only Anthropic's usage endpoint (with the token Claude Code already stores), Open-Meteo for weather and frankfurter.dev for currency rates, if you use those tools.
+**On the Mac itself,** MyNotch reads the files Claude Code and Codex already keep (`~/.claude`, `~/.codex`) and calls only Anthropic's usage endpoint (with the token Claude Code already stores), Open-Meteo for weather, frankfurter.dev for currency rates and [LRCLIB](https://lrclib.net) for lyrics, if you use those tools. Lyrics are looked up only while the Now Playing tab is open, by song name, artist and length. For web videos it asks first, and you can turn it off in Settings.
 
 ## Permissions (all optional)
 
