@@ -44,7 +44,7 @@ public final class MainActivity extends Activity {
             return i;
         });
         setContentView(scroll);
-        if (b == null) offerPairing(getIntent());
+        if (b == null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) offerPairing(getIntent());
     }
 
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); offerPairing(i); }
@@ -77,12 +77,13 @@ public final class MainActivity extends Activity {
                 && checkSelfPermission(Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED;
     }
     private boolean battery() { return ((PowerManager) getSystemService(POWER_SERVICE)).isIgnoringBatteryOptimizations(getPackageName()); }
+    private boolean told() { return Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED; }
     private boolean overlay() { return Settings.canDrawOverlays(this); }
 
     private void tick() {
         ui.removeCallbacksAndMessages(null);
         boolean paired = Pairing.load(this) != null;
-        String now = paired + " " + notes() + calls() + battery() + overlay() + Link.status + Link.macName;
+        String now = paired + " " + notes() + calls() + battery() + overlay() + told() + Link.status + Link.macName;
         if (!now.equals(shown)) { shown = now; draw(paired); }
         ui.postDelayed(this::tick, 1000);
     }
@@ -119,10 +120,13 @@ public final class MainActivity extends Activity {
                         : "Android needs \"Display over other apps\" to open their call screen when you answer on the Mac.",
                 overlay(), "Allow", () -> open(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, self())));
 
+        step("Files from your Mac (optional)", told() ? "They land in Downloads › MyNotch, and you get told." : "They land in Downloads › MyNotch. Allow this to get told when one arrives.",
+                told(), "Allow", () -> ask("askedNotify", Manifest.permission.POST_NOTIFICATIONS));
+
         page.addView(gap(12));
         page.addView(text("Send anything to your Mac", 20, TEXT, true));
         page.addView(gap(6));
-        page.addView(text("In Photos, Files or any app, tap Share and pick MyNotch. Videos, photos, PDFs, links and text all work, up to 2 GB each.", 16, MUTED, false));
+        page.addView(text("In Photos, Files or any app, tap Share and pick MyNotch. Videos, photos, PDFs, links and text all work, up to 2 GB each. Or select text anywhere and pick Send to Mac.", 16, MUTED, false));
         page.addView(gap(28));
         page.addView(button("Disconnect this Mac", false, () -> new AlertDialog.Builder(this)
                 .setTitle("Disconnect this Mac?").setMessage("Notifications and calls stop showing there. Scan the code again to reconnect.")
@@ -152,13 +156,14 @@ public final class MainActivity extends Activity {
         open(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
     }
 
-    private void askCalls() {
-        String[] p = {Manifest.permission.READ_PHONE_STATE, Manifest.permission.ANSWER_PHONE_CALLS};
-        boolean asked = Pairing.prefs(this).getBoolean("askedCalls", false);
-        if (asked && !shouldShowRequestPermissionRationale(p[0]) && !shouldShowRequestPermissionRationale(p[1]))
-            open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, self()));      // Android won't ask twice
-        else requestPermissions(p, 1);
-        Pairing.prefs(this).edit().putBoolean("askedCalls", true).apply();
+    private void askCalls() { ask("askedCalls", Manifest.permission.READ_PHONE_STATE, Manifest.permission.ANSWER_PHONE_CALLS); }
+
+    private void ask(String memo, String... permissions) {
+        boolean again = Pairing.prefs(this).getBoolean(memo, false);
+        for (String p : permissions) if (shouldShowRequestPermissionRationale(p)) again = false;
+        if (again) open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, self()));      // Android won't ask twice
+        else requestPermissions(permissions, 1);
+        Pairing.prefs(this).edit().putBoolean(memo, true).apply();
     }
 
     private Uri self() { return Uri.fromParts("package", getPackageName(), null); }

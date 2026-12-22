@@ -1,5 +1,6 @@
 #!/bin/zsh
 # Builds the Android companion app with the SDK tools directly (no Gradle, nothing to download).
+#   ./scripts/android.sh install   also puts it on the phone connected by USB (keeps its pairing)
 #   ./scripts/android.sh   → link/public/mynotch.apk   (served by the Worker in link/)
 # Signed with ~/.android/debug.keystore: updates only install over a build signed with the same file.
 set -euo pipefail
@@ -26,3 +27,5 @@ javac -nowarn --release 11 -classpath "$JAR" -d $OUT/classes $(find android/java
 rm -f link/public/mynotch.apk.idsig
 echo "✓ Built link/public/mynotch.apk $VERSION ($CODE), $(du -h link/public/mynotch.apk | cut -f1 | tr -d ' ')"
 "$BT/apksigner" verify --print-certs link/public/mynotch.apk | sed -n 's/.*SHA-256 digest: /cert sha256 /p' | head -1
+
+case "${1:-}" in install) "$SDK/platform-tools/adb" install -r link/public/mynotch.apk | tail -1 ;; esac

@@ -13,6 +13,7 @@ import android.service.notification.StatusBarNotification;
 import android.telecom.TelecomManager;
 import android.telephony.TelephonyManager;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -24,7 +25,7 @@ import org.json.JSONObject;
  */
 final class Calls {
     private static final Pattern ANSWER = Pattern.compile("answer|accept", Pattern.CASE_INSENSITIVE);
-    private static final Pattern END = Pattern.compile("declin|reject|hang ?up|end|dismiss", Pattern.CASE_INSENSITIVE);
+    private static final Pattern END = Pattern.compile("declin|reject|hang ?up|\\bend\\b|dismiss", Pattern.CASE_INSENSITIVE);
     private static final int INCOMING = 1, ONGOING = 2;
 
     private final Context ctx;
@@ -39,8 +40,10 @@ final class Calls {
     private boolean sim;                        // …and Android tells us itself when it connects and ends
     private PendingIntent answer, end;
     private boolean simRinging;
+    private boolean busy;                       // a phone call is connected
+    private final Supplier<StatusBarNotification[]> showing;
 
-    Calls(Context c, Consumer<JSONObject> out) { ctx = c; this.out = out; }
+    Calls(Context c, Supplier<StatusBarNotification[]> showing, Consumer<JSONObject> out) { ctx = c; this.showing = showing; this.out = out; }
 
     static boolean isCall(Notification n) {
         String template = n.extras.getString(Notification.EXTRA_TEMPLATE, "");
@@ -51,6 +54,8 @@ final class Calls {
         String i = id;
         return i == null ? null : new JSONObject().put("e", "call").put("id", i).put("state", state).put("name", name).put("app", app);
     }
+
+    boolean ringing() { return id != null && state.equals("ringing"); }
 
     private void tell() { try { JSONObject o = current(); if (o != null) out.accept(o); } catch (JSONException ignored) { } }
 
@@ -89,9 +94,13 @@ final class Calls {
         boolean fromPhone = isPhoneApp(s.getPackageName());
         boolean same = id != null && (fromPhone ? phoneApp : pkg.equals(s.getPackageName()));
         boolean ringing = type == INCOMING || (type == 0 && (yes != null || (fromPhone && simRinging)));
-        boolean ongoing = type == ONGOING || (type == 0 && !ringing);
+        boolean ongoing = type == ONGOING || (type == 0 && !ringing && s.isOngoing());      // not a "Missed call" left behind
 
         if (ringing) {
+            // Call waiting: Android would end the call you're on, not the new one. Leave that choice to the phone.
+            if (fromPhone && (busy || (same && state.equals("active")))) return;
+            // WhatsApp also makes Android say "ringing"; if we guessed a normal call before its notification came, correct that.
+            if (!fromPhone && id != null && phoneApp && key.isEmpty()) { begin(s.getPackageName(), false); same = true; }
             if (id != null && !same) return;      // second call while one is up: the phone handles it
             if (id == null) begin(s.getPackageName(), fromPhone);
         } else if (!same) return;
@@ -128,19 +137,24 @@ final class Calls {
 
     void simState(String s) {
         if (TelephonyManager.EXTRA_STATE_RINGING.equals(s)) {
-            if (simRinging) return;
+            if (simRinging || busy) return;
             simRinging = true;
             // The dialer's notification usually lands first with the name; don't wait long if it doesn't.
             main.postDelayed(() -> {
                 if (!simRinging || id != null) return;
+                StatusBarNotification[] all = showing.get();      // it may have come before we knew it was ringing
+                if (all != null) for (StatusBarNotification n : all) if (isCall(n.getNotification()) && isPhoneApp(n.getPackageName())) posted(n);
+                if (id != null) return;
                 begin("", true);
                 tell();
             }, 600);
         } else if (TelephonyManager.EXTRA_STATE_OFFHOOK.equals(s)) {
             simRinging = false;
+            busy = true;
             if (id != null && sim && state.equals("ringing")) { state = "active"; tell(); }
         } else if (TelephonyManager.EXTRA_STATE_IDLE.equals(s)) {
             simRinging = false;
+            busy = false;
             if (sim) finish();
         }
     }
@@ -159,7 +173,7 @@ final class Calls {
 
     @SuppressWarnings("deprecation")    // no replacement exists for apps that aren't the dialer
     void answer(String which) throws Exception {
-        if (!which.equals(id)) return;
+        if (!which.equals(id) || !state.equals("ringing")) return;
         if (phoneApp && mayControl()) telecom().acceptRingingCall();
         else if (answer != null) NoteService.fire(ctx, answer);
     }

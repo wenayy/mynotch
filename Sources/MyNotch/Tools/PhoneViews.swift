@@ -83,11 +83,25 @@ struct PhoneView: View {
     private var link: PhoneLink { .shared }
     @State var showApps = false
     @State private var showPairing = false
+    @State var confirmForget = false
 
     var body: some View {
         if !link.isPaired || showPairing {
             PhonePairing(canCancel: link.isPaired) { showPairing = false }
-                .onChange(of: link.lastContact) { _, _ in if link.isPaired { showPairing = false } }
+                .onChange(of: link.pairings) { _, _ in showPairing = false }
+        } else if !PhoneDrop.shared.running && !PhoneDrop.shared.starting {
+            EmptyState(symbol: "iphone.slash", title: "The phone link is off", subtitle: PhoneDrop.shared.error ?? "Calls, notifications and files from your phone can't reach this Mac.",
+                       actionTitle: "Turn on") { PhoneDrop.shared.start() }
+        } else if confirmForget {
+            VStack(spacing: 10) {
+                EmptyState(symbol: "iphone.slash", title: "Forget \(link.deviceName ?? "this phone")?",
+                           subtitle: "It can't connect again until you scan a new code. The MyNotch page saved on any phone stops working too.")
+                HStack(spacing: 8) {
+                    PillButton(title: "Keep it") { confirmForget = false }
+                    PillButton(title: "Forget phone", prominent: true, tint: .callRed) { confirmForget = false; link.unpair() }
+                }
+            }
+            .padding(.bottom, 14)
         } else {
             VStack(spacing: 8) {
                 header
@@ -102,6 +116,16 @@ struct PhoneView: View {
             Text(link.deviceName ?? "Phone").font(.system(size: 13, weight: .semibold)).lineLimit(1)
             Text(status).font(.system(size: 11)).foregroundStyle(Theme.secondary).lineLimit(1)
             Spacer()
+            if !showApps {
+                IconButton(symbol: link.ringingPhone ? "bell.slash.fill" : "bell.and.waves.left.and.right.fill", size: 11, active: link.ringingPhone,
+                           help: link.ringingPhone ? "Stop ringing" : "Ring my phone, even on silent") { link.toggleFinding() }
+                    .disabled(!link.connected && !link.ringingPhone)
+                Menu {
+                    Button("Files…") { sendFiles() }
+                    Button("Copied text") { sendClipboard() }
+                } label: { Image(systemName: "arrow.up.forward.app.fill").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.secondary).frame(width: 26, height: 24).contentShape(Rectangle()) }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Send to phone").accessibilityLabel("Send to phone")
+            }
             if !showApps && !link.notes.isEmpty { PillButton(title: "Clear all") { link.dismissAll() }.help("Also clears them on the phone") }
             PillButton(title: showApps ? "Done" : "Apps", symbol: showApps ? nil : "slider.horizontal.3") { withAnimation(.easeInOut(duration: 0.15)) { showApps.toggle() } }
             Menu {
@@ -109,14 +133,31 @@ struct PhoneView: View {
                 Toggle("Show message text in alerts", isOn: Binding(get: { link.showText }, set: { link.showText = $0 }))
                 Divider()
                 Button("Show pairing code") { showPairing = true }
-                Button("Forget this phone") { link.unpair() }
+                Button("Forget this phone…") { confirmForget = true }
             } label: { Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold)).frame(width: 26, height: 24).contentShape(Rectangle()) }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Phone options").accessibilityLabel("Phone options")
         }
         .frame(height: 26)
     }
 
+    private func sendFiles() {
+        NotchManager.shared?.presentDialog(reopen: .phone) {
+            let p = NSOpenPanel()
+            p.allowsMultipleSelection = true; p.canChooseDirectories = true
+            p.prompt = "Send"; p.message = "They land in Downloads › MyNotch on your phone."
+            if p.runModal() == .OK { PhoneDrop.shared.send(p.urls) }
+        }
+    }
+
+    private func sendClipboard() {
+        let pb = NSPasteboard.general
+        if let u = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !u.isEmpty { PhoneDrop.shared.send(u) }
+        else if let t = pb.string(forType: .string) { PhoneDrop.shared.send([], texts: [t]) }
+    }
+
     private var status: String {
+        let sending = PhoneDrop.shared.outbox.filter(\.sending).count
+        if link.connected, sending > 0 { return sending == 1 ? "Sending 1 file…" : "Sending \(sending) files…" }
         guard link.connected else { return "Last heard from \(Fmt.ago(link.lastContact))" }
         return link.battery.map { "\($0)%" + (link.charging ? ", charging" : "") } ?? "Connected"
     }
@@ -140,7 +181,6 @@ private struct NoteRow: View {
     @State private var hover = false
     @State private var replying = false
     @State private var text = ""
-    @State private var sent = false
     @FocusState private var focused: Bool
 
     private var canReply: Bool { note.actions.contains(where: \.isReply) }
@@ -161,8 +201,7 @@ private struct NoteRow: View {
                 }
                 Spacer(minLength: 8)
                 if hover && !replying { controls } else {
-                    Text(sent ? "Sent" : Fmt.ago(note.time)).font(.system(size: 11)).monospacedDigit()
-                        .foregroundStyle(sent ? Color.callGreen : Theme.tertiary)
+                    outcome.font(.system(size: 11)).monospacedDigit()
                 }
             }
             if replying {
@@ -182,6 +221,18 @@ private struct NoteRow: View {
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .contextMenu { rulePicker }
+        .onDisappear { if replying { vm.holdOpen = false } }       // another tab, or read on the phone: don't leave the notch stuck open
+        .onChange(of: focused) { _, on in if !on && replying && text.isEmpty { stop() } }
+    }
+
+    /// Where a reply got to; otherwise when the message came.
+    @ViewBuilder private var outcome: some View {
+        switch link.replies[note.id] {
+        case .sending: Text("Sending…").foregroundStyle(Theme.secondary)
+        case .sent: Text("Sent").foregroundStyle(Color.callGreen)
+        case .failed(let t): Button("Not sent, try again") { text = t; start() }.buttonStyle(.plain).foregroundStyle(Color.callRed)
+        case nil: Text(Fmt.ago(note.time)).foregroundStyle(Theme.tertiary)
+        }
     }
 
     private var controls: some View {
@@ -205,7 +256,7 @@ private struct NoteRow: View {
     }
 
     private func start() {
-        replying = true; sent = false
+        replying = true
         vm.holdOpen = true
         vm.takeKeyboard()
         DispatchQueue.main.async { focused = true }
@@ -214,7 +265,7 @@ private struct NoteRow: View {
     private func sendReply() {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         link.reply(text, to: note)
-        stop(); sent = true
+        stop()
     }
 }
 
@@ -279,7 +330,7 @@ private struct PhonePairing: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("See your phone's calls and messages here").font(.system(size: 14, weight: .semibold))
                 step(1, "Scan with your Android phone's camera.")
-                step(2, "Install MyNotch for Android from the page that opens.")
+                step(2, "Install MyNotch for Android the way the page shows.")
                 step(3, "Go back to that page and tap Connect.")
                 Text("Works while the phone is on Do Not Disturb. Calls and messages go straight from the phone to this Mac, encrypted.")
                     .font(.system(size: 11)).foregroundStyle(Theme.secondary).fixedSize(horizontal: false, vertical: true).padding(.top, 2)

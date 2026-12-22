@@ -8,3 +8,11 @@ id = "df39f9b04e484bd59222ba8e91138c3b"
 
 [assets]
 directory = "./public"
+
+[[durable_objects.bindings]]
+name = "ADDRESS"
+class_name = "Address"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Address"]

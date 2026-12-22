@@ -56,6 +56,9 @@ final class PhoneLink {
     private(set) var charging = false
     private(set) var connected = false
     private(set) var lastContact: Date?
+    private(set) var pairings = 0                  // goes up each time a phone finishes pairing
+    private(set) var replies: [String: ReplyState] = [:]      // by note id
+    private(set) var ringingPhone = false          // "Ring my phone" is on
     private(set) var apps: [String: String] = PhoneLink.stored("phoneApps", [:])     // package → name, everything seen so far
     private(set) var rules: [String: Rule] = PhoneLink.stored("phoneRules", [:])
 
@@ -64,10 +67,24 @@ final class PhoneLink {
 
     var isPaired: Bool { deviceName != nil }
 
+    enum ReplyState: Equatable { case sending, sent, failed(String) }      // failed keeps the text so it isn't lost
+
+    /// Commands stay here until the phone says it has them, so a dropped connection can't lose one.
+    /// `q` only ever rises; the phone skips numbers it has already done.
+    private struct Command { var q: Int; var body: [String: Any]; var expires: Date; var replyTo: String?; var sent = false }
+
     @ObservationIgnored private var keyData: Data
     @ObservationIgnored private var seen: [String: Date] = [:]                     // request ids, against replays
-    @ObservationIgnored private var parked: (id: String, reply: (Data?) -> Void, work: DispatchWorkItem)?
-    @ObservationIgnored private var commands: [(body: [String: Any], expires: Date)] = []
+    @ObservationIgnored private var parked: (id: String, reply: (Data?) -> Void, work: DispatchWorkItem, at: Date)?
+    @ObservationIgnored private var commands: [Command] = []
+    @ObservationIgnored private var nextQ = Int(Date().timeIntervalSince1970 * 1000)
+    @ObservationIgnored private var sentReplies: [Int: (note: String, text: String)] = [:]
+    @ObservationIgnored private var owner = UserDefaults.standard.string(forKey: "phoneDevice")     // the one phone we listen to
+    @ObservationIgnored private var lastCallAt = 0.0                               // phone clock, ms
+    @ObservationIgnored private var askedIcons = Set<String>()
+    @ObservationIgnored private var ringTimer: Timer?
+    @ObservationIgnored private var findWork: DispatchWorkItem?
+    @ObservationIgnored private let files = DispatchQueue(label: "mynotch.phoneicons", qos: .utility)
     @ObservationIgnored private var synced = false                                 // have we had a full snapshot since launch?
     @ObservationIgnored private var icons: [String: NSImage] = [:]
     @ObservationIgnored private var watchdog: Timer?
@@ -105,12 +122,14 @@ final class PhoneLink {
         return URL(string: "\(PhoneDrop.linkBase)/p/\(drop.linkID)#\(drop.token).\(k)")
     }
 
-    /// Forgets the phone and changes the key, so the old pairing can never connect again.
+    /// Forgets the phone and changes both secrets, so nothing it saved can connect again.
     func unpair() {
         keyData = Self.newKey()
-        deviceName = nil; battery = nil; lastContact = nil; connected = false; synced = false
-        notes = []; call = nil; commands = []
-        UserDefaults.standard.removeObject(forKey: "phoneName")
+        PhoneDrop.shared.changeToken()
+        deviceName = nil; battery = nil; lastContact = nil; connected = false; synced = false; owner = nil
+        notes = []; commands = []; replies = [:]; sentReplies = [:]; lastCallAt = 0; askedIcons = []; apps = [:]; rules = [:]
+        setCall(nil); stopFinding()
+        for k in ["phoneName", "phoneDevice", "phoneApps", "phoneRules"] { UserDefaults.standard.removeObject(forKey: k) }
         release([])
     }
 
@@ -129,6 +148,15 @@ final class PhoneLink {
         seen = seen.filter { now.timeIntervalSince($0.value) < 700 }
         guard abs(ms / 1000 - now.timeIntervalSince1970) < 300, seen[id] == nil else { return reply(nil) }
         seen[id] = now
+        // One phone at a time. The code can be scanned again (new phone, reinstall): the latest one wins.
+        if let dev = msg["dev"] as? String {
+            let fresh = msg["fresh"] as? Bool ?? false
+            if fresh || owner == nil {
+                if owner != dev { owner = dev; UserDefaults.standard.set(dev, forKey: "phoneDevice") }
+                if fresh { pairings += 1 }
+            } else if dev != owner { return reply(nil) }
+        }
+        acknowledge(msg["ack"] as? Int)
 
         let previousContact = lastContact
         lastContact = now
@@ -145,8 +173,10 @@ final class PhoneLink {
             let known = Set(notes.map(\.id))
             let list = (msg["notes"] as? [[String: Any]] ?? []).compactMap(parse).sorted { $0.time > $1.time }
             withAnimation(.easeInOut(duration: 0.2)) { notes = list }
-            apply(call: msg["call"] as? [String: Any])
+            if ms >= lastCallAt { apply(call: msg["call"] as? [String: Any]) }      // else a newer event already told us
             synced = true
+            askForIcons(list.map(\.pkg))
+            PhoneDrop.shared.resend()
             // Anything that arrived while the phone couldn't reach us still deserves its alert.
             if let last = previousContact {
                 for n in list.filter({ !known.contains($0.id) && $0.time > last && now.timeIntervalSince($0.time) < 600 }).prefix(3).reversed() { announce(n) }
@@ -155,12 +185,15 @@ final class PhoneLink {
         case "poll":
             release([])
             let work = DispatchWorkItem { [weak self] in self?.release([]) }
-            parked = (id, reply, work)
+            parked = (id, reply, work, now)
             if !synced { return release([["c": "hello"]]) }
             flush()
             if parked != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 25, execute: work) }
         case "event":
-            for e in msg["events"] as? [[String: Any]] ?? [] { apply(event: e) }
+            for e in msg["events"] as? [[String: Any]] ?? [] {
+                if e["e"] as? String == "call" { lastCallAt = ms }
+                apply(event: e)
+            }
             reply(seal(id, []))
         default:
             reply(seal(id, []))
@@ -182,17 +215,39 @@ final class PhoneLink {
     }
 
     /// Commands expire: nobody wants a call answered a minute after they clicked.
-    private func send(_ c: [String: Any], ttl: TimeInterval = 300) {
-        commands.append((c, Date().addingTimeInterval(ttl)))
+    @discardableResult
+    func send(_ c: [String: Any], ttl: TimeInterval = 300, replyTo: String? = nil) -> Int {
+        let q = max(nextQ, Int(Date().timeIntervalSince1970 * 1000))
+        nextQ = q + 1
+        var body = c
+        body["q"] = q
+        commands.append(Command(q: q, body: body, expires: Date().addingTimeInterval(ttl), replyTo: replyTo))
         flush()
+        return q
     }
 
     private func flush() {
-        commands.removeAll { $0.expires < Date() }
+        let now = Date()
+        for c in commands where c.expires < now { if let r = c.replyTo { fail(reply: c.q, on: r) } }
+        commands.removeAll { $0.expires < now }
+        // Parked before the Mac slept: that connection died long ago, even if writing to it seems to work.
+        if let p = parked, now.timeIntervalSince(p.at) > 30 { p.work.cancel(); parked = nil }
         guard parked != nil, !commands.isEmpty else { return }
-        let out = commands.map(\.body)
-        commands = []
-        release(out)
+        for i in commands.indices { commands[i].sent = true }
+        release(commands.map(\.body))
+    }
+
+    /// The phone repeats the last command number it took with every message.
+    private func acknowledge(_ ack: Int?) {
+        guard let ack else { return commands.removeAll { $0.sent } }       // a phone app from before 1.2
+        nextQ = max(nextQ, ack + 1)                                        // our clock went back
+        for c in commands where c.q <= ack { if let r = c.replyTo, replies[r] == .sending { replies[r] = .sent } }
+        commands.removeAll { $0.q <= ack }
+    }
+
+    private func fail(reply q: Int, on note: String) {
+        guard let r = sentReplies.removeValue(forKey: q) else { return }
+        replies[note] = .failed(r.text)
     }
 
     private func startWatchdog() {
@@ -201,6 +256,8 @@ final class PhoneLink {
             guard let self else { return t.invalidate() }
             let quiet = Date().timeIntervalSince(self.lastContact ?? .distantPast)
             if self.connected, quiet > 45 { withAnimation { self.connected = false } }
+            self.flush()                         // lets expired commands say so
+            if let c = self.call, c.state == .ringing, -c.since.timeIntervalSinceNow > 90 { self.setCall(nil) }     // no phone rings that long
             if quiet > 90 {                      // phone gone: a call we can't see the end of must not hang around
                 if self.call != nil { self.setCall(nil) }
                 t.invalidate(); self.watchdog = nil
@@ -234,10 +291,18 @@ final class PhoneLink {
                 notes.insert(n, at: 0)
                 if notes.count > 100 { notes.removeLast(notes.count - 100) }
             }
+            if icon(n.pkg) == nil { askForIcons([n.pkg]) }
             announce(n)
+        case "got":
+            PhoneDrop.shared.delivered(e["id"] as? String ?? "", ok: e["ok"] as? Bool ?? false, why: e["why"] as? String)
+        case "fail":
+            if let q = (e["q"] as? NSNumber)?.intValue, let r = sentReplies[q] { fail(reply: q, on: r.note) }
+        case "ringstop":
+            stopFinding()
         case "gone":
             guard let key = e["key"] as? String else { return }
             withAnimation(.easeInOut(duration: 0.2)) { notes.removeAll { $0.id == key } }
+            if replies[key] == .sent { replies[key] = nil }
             PeekCenter.shared.withdraw(tag: key)       // read on the phone: no point alerting any more
         case "call":
             apply(call: e)
@@ -261,17 +326,34 @@ final class PhoneLink {
         let isNew = call?.id != id
         let since = !isNew && call?.state == s ? call!.since : Date()
         setCall(Call(id: id, name: name, app: o["app"] as? String ?? "Phone", state: s, since: since))
-        if isNew, s == .ringing, AppSettings.shared.playSounds { NSSound(named: "Submarine")?.play() }
+    }
+
+    /// Rings gently until it's answered, declined or you open the notch. The phone itself is usually silent.
+    private func ring() {
+        guard call?.state == .ringing else { ringTimer?.invalidate(); ringTimer = nil; return }
+        guard ringTimer == nil else { return }
+        let play = { if AppSettings.shared.playSounds { NSSound(named: "Submarine")?.play() } }
+        play()
+        ringTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] t in
+            guard let c = self?.call, c.state == .ringing, c.pending == nil, NotchManager.shared?.activeVM?.isOpen != true else {
+                t.invalidate()                                  // stays set, so this call won't start ringing again
+                return
+            }
+            play()
+        }
     }
 
     private func setCall(_ c: Call?) {
         guard c != call else { return }
         withAnimation(.spring(response: 0.42, dampingFraction: 0.8)) { call = c }
+        ring()
+        // The notch just changed size under a pointer that may not move: decide again who gets its clicks.
+        DispatchQueue.main.async { NotchManager.shared?.controllers.values.forEach { $0.vm.callChanged() } }
     }
 
     // MARK: What you can do from the notch
 
-    func answer() { act("answer", "Answering…") }
+    func answer() { if call?.state == .ringing { act("answer", "Answering…") } }
     func declineOrHangUp() { act(call?.state == .active ? "hangup" : "decline", call?.state == .active ? "Ending…" : "Declining…") }
 
     private func act(_ cmd: String, _ label: String) {
@@ -301,8 +383,33 @@ final class PhoneLink {
 
     func reply(_ text: String, to n: Note) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, let a = n.actions.first(where: \.isReply) else { return }
-        send(["c": "reply", "key": n.id, "i": a.index, "text": String(t.prefix(4000))])
+        guard !t.isEmpty else { return }
+        guard let a = n.actions.first(where: \.isReply) else { replies[n.id] = .failed(t); return }
+        replies[n.id] = .sending
+        let q = send(["c": "reply", "key": n.id, "i": a.index, "text": String(t.prefix(4000))], replyTo: n.id)
+        sentReplies[q] = (n.id, t)
+    }
+
+    // MARK: Ring my phone, clipboard
+
+    func toggleFinding() {
+        if ringingPhone { send(["c": "ringstop"], ttl: 60); return stopFinding() }
+        send(["c": "ring"], ttl: 20)
+        ringingPhone = true
+        let w = DispatchWorkItem { [weak self] in self?.stopFinding() }
+        findWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 50, execute: w)      // the phone gives up after 45 s
+    }
+
+    private func stopFinding() { findWork?.cancel(); findWork = nil; ringingPhone = false }
+
+    static let maxClip = 200_000      // Android refuses clipboards much larger than this
+
+    /// Puts text on the phone's clipboard. False if it has to go another way.
+    func copyToPhone(_ text: String) -> Bool {
+        guard connected, text.utf8.count <= Self.maxClip else { return false }
+        send(["c": "clip", "text": text], ttl: 60)
+        return true
     }
 
     func rule(_ pkg: String) -> Rule { rules[pkg] ?? .auto }
@@ -318,7 +425,14 @@ final class PhoneLink {
         }
     }
 
-    // MARK: App icons (sent once per app, kept on disk)
+    // MARK: App icons (asked for once per app, kept on disk)
+
+    private func askForIcons(_ pkgs: [String]) {
+        let missing = Set(pkgs).filter { !askedIcons.contains($0) && icon($0) == nil }
+        guard !missing.isEmpty else { return }
+        askedIcons.formUnion(missing)
+        send(["c": "icons", "pkgs": Array(missing)])
+    }
 
     private static func iconFile(_ pkg: String) -> URL? {
         guard !pkg.isEmpty, pkg.count < 200, !pkg.hasPrefix("."),
@@ -328,8 +442,8 @@ final class PhoneLink {
 
     private func saveIcons(_ list: [String: String]) {
         for (pkg, b64) in list {
-            guard let f = Self.iconFile(pkg), let d = Data(base64Encoded: b64), d.count < 200_000, let img = NSImage(data: d) else { continue }
-            try? d.write(to: f, options: .atomic)
+            guard icons[pkg] == nil, let f = Self.iconFile(pkg), let d = Data(base64Encoded: b64), d.count < 200_000, let img = NSImage(data: d) else { continue }
+            files.async { try? d.write(to: f, options: .atomic) }
             icons[pkg] = img
         }
     }

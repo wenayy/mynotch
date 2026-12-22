@@ -7,16 +7,21 @@ import android.content.SharedPreferences;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.Settings;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -31,6 +36,7 @@ final class Link {
     interface Host {
         JSONObject snapshot() throws JSONException;       // {notes:[…], call:{…}?, icons:{…}}
         void command(JSONObject c) throws JSONException;
+        boolean urgent();                                  // a call is ringing: keep trying, fast
     }
 
     enum Status { NOT_PAIRED, CONNECTING, CONNECTED, REJECTED }
@@ -42,7 +48,11 @@ final class Link {
     private final Host host;
     private final ExecutorService sender = Executors.newSingleThreadExecutor();
     private final Object wake = new Object();
-    private volatile boolean running = true, dirty = true, nudged;
+    private final List<JSONObject> queue = new ArrayList<>();
+    private volatile boolean running = true, dirty = true, nudged, paused;
+    private volatile boolean reached;       // an event just got through: the address is good, park again at once
+    private volatile int seq;               // events so far, to notice one that raced a snapshot
+    private volatile long lastKick;
     private final AtomicReference<HttpURLConnection> parked = new AtomicReference<>();
     private final Thread poller = new Thread(this::pollLoop, "mynotch-poll");
 
@@ -67,27 +77,70 @@ final class Link {
 
     private void nudge() { synchronized (wake) { nudged = true; wake.notifyAll(); } }
 
+    /** Something suggests the Mac may be back (screen on, Wi-Fi or hotspot changed): stop waiting. */
+    void maybeBack() { if (status != Status.CONNECTED || paused) nudge(); }
+
+    private PowerManager.WakeLock stayAwake(long ms) {
+        PowerManager.WakeLock l = ((PowerManager) ctx.getSystemService(Context.POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mynotch:link");
+        l.setReferenceCounted(false);
+        l.acquire(ms);
+        return l;
+    }
+
+    /** Events go out in order; whatever piles up during a request leaves together in the next one. */
     void send(JSONObject event) {
         if (!running) return;
-        PowerManager.WakeLock lock = ((PowerManager) ctx.getSystemService(Context.POWER_SERVICE))
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mynotch:event");
-        lock.acquire(15000);
-        sender.execute(() -> {
-            try {
-                JSONObject m = new JSONObject().put("kind", "event").put("events", new JSONArray().put(event));
-                Object icons = event.remove("icons");
-                if (icons != null) m.put("icons", icons);
-                try { request(m, 6000, null); }
-                catch (IOException e) {
-                    if (e instanceof Wire.Rejected || !lookUp(ctx)) throw e;
-                    request(m, 6000, null);     // the Mac just moved to a new address
-                }
-            } catch (Exception e) {
-                resync();       // the snapshot carries whatever this event would have said
-            } finally {
-                if (lock.isHeld()) lock.release();
+        String kind = event.optString("e");
+        boolean note = kind.equals("note") || kind.equals("gone");
+        if (note || kind.equals("call")) seq++;
+        if (note && status != Status.CONNECTED) {
+            // Away from the Mac. The snapshot on reconnect carries this, so don't spend battery on every notification.
+            dirty = true;
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastKick > 60_000) { lastKick = now; stayAwake(10_000); nudge(); }
+            return;
+        }
+        synchronized (queue) { queue.add(event); }
+        PowerManager.WakeLock lock = stayAwake(20_000);
+        try { sender.execute(() -> { try { drain(); } finally { if (lock.isHeld()) lock.release(); } }); }
+        catch (RejectedExecutionException e) { lock.release(); }
+    }
+
+    private void drain() {
+        List<JSONObject> batch;
+        synchronized (queue) {
+            if (queue.isEmpty()) return;
+            batch = new ArrayList<>(queue.subList(0, Math.min(40, queue.size())));
+            queue.subList(0, batch.size()).clear();
+        }
+        try {
+            JSONArray events = new JSONArray();
+            JSONObject icons = new JSONObject();
+            boolean ringing = false;
+            for (JSONObject e : batch) {
+                Object o = e.remove("icons");
+                if (o instanceof JSONObject) for (Iterator<String> i = ((JSONObject) o).keys(); i.hasNext(); ) { String k = i.next(); icons.put(k, ((JSONObject) o).get(k)); }
+                ringing |= e.optString("state").equals("ringing");
+                events.put(e);
             }
-        });
+            JSONObject m = new JSONObject().put("kind", "event").put("events", events);
+            if (icons.length() > 0) m.put("icons", icons);
+            try { request(m, 6000, null); }
+            catch (IOException e) {
+                if (e instanceof Wire.Rejected || !lookUp(ctx)) throw e;
+                request(m, 6000, null);     // the Mac just moved to a new address
+            }
+            // Answer and Decline come back on the parked request. Make sure there is a live one, right now.
+            reached = true;
+            if (ringing) { HttpURLConnection c = parked.get(); if (c != null) c.disconnect(); }
+            if (ringing || paused) nudge();
+        } catch (Exception e) {
+            if (status == Status.CONNECTED) status = Status.CONNECTING;
+            resync();       // the snapshot carries whatever these events would have said
+        }
+        boolean more;
+        synchronized (queue) { more = !queue.isEmpty(); }
+        if (more && running) drain();
     }
 
     private void pollLoop() {
@@ -97,33 +150,45 @@ final class Link {
                 if (Pairing.load(ctx) == null) { status = Status.NOT_PAIRED; pause(3600_000); continue; }
                 if (dirty) {
                     dirty = false;
-                    try { request(host.snapshot().put("kind", "hello").put("device", deviceName()), 8000, parked); }
+                    int at = seq;
+                    boolean fresh = Pairing.prefs(ctx).getBoolean("fresh", false);
+                    try { request(host.snapshot().put("kind", "hello").put("device", deviceName()).put("fresh", fresh), 8000, parked); }
                     catch (Exception e) { dirty = true; throw e; }
+                    if (fresh) Pairing.prefs(ctx).edit().remove("fresh").apply();
+                    failures = 0;
+                    if (seq != at) { dirty = true; Thread.sleep(400); continue; }     // something happened meanwhile: the Mac may have it in the wrong order
                 }
                 request(new JSONObject().put("kind", "poll"), 40_000, parked);
                 failures = 0;
+                reached = false;
             } catch (Wire.Rejected e) {
                 status = Status.REJECTED;
                 dirty = true;
+                lookUp(ctx);            // or a different Mac now has the old address
                 pause(60_000);
             } catch (Exception e) {
                 if (!running) return;
+                if (reached) { reached = false; continue; }
                 if (status == Status.CONNECTED) status = Status.CONNECTING;
                 dirty = true;
                 boolean moved = lookUp(ctx);
                 failures++;
-                if (!moved || failures > 1) pause(Math.min(120_000, 2000L << Math.min(failures, 6)));
+                if ((!moved || failures > 1) && pause(host.urgent() ? 2000 : Math.min(120_000, 2000L << Math.min(failures, 6)))) failures = 0;
             }
         }
     }
 
-    private void pause(long ms) {
+    /** True if something cut the wait short. */
+    private boolean pause(long ms) {
         synchronized (wake) {
+            paused = true;
             if (!nudged) try { wake.wait(ms); } catch (InterruptedException ignored) { }
+            paused = false;
+            boolean n = nudged;
             nudged = false;
+            return n;
         }
     }
-
     private void request(JSONObject m, int timeout, AtomicReference<HttpURLConnection> slot) throws IOException, GeneralSecurityException, JSONException {
         Pairing p = Pairing.load(ctx);
         if (p == null) throw new IOException("not paired");
@@ -134,7 +199,7 @@ final class Link {
             ip = s.getString("ip", null);
         }
         String id = Wire.requestId();
-        m.put("n", id).put("t", System.currentTimeMillis());
+        m.put("n", id).put("t", System.currentTimeMillis()).put("dev", Pairing.device(ctx)).put("ack", s.getLong("ack", 0));
         Intent b = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         if (b != null) {
             m.put("bat", 100 * b.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) / Math.max(1, b.getIntExtra(BatteryManager.EXTRA_SCALE, 100)));
@@ -146,7 +211,17 @@ final class Link {
         macName = r.optString("mac", "your Mac");
         status = Status.CONNECTED;
         JSONArray cmds = r.optJSONArray("cmds");
-        for (int i = 0; cmds != null && i < cmds.length(); i++) run(cmds.getJSONObject(i));
+        synchronized (this) {
+            for (int i = 0; cmds != null && i < cmds.length(); i++) {
+                JSONObject c = cmds.getJSONObject(i);
+                long q = c.optLong("q");                          // the Mac repeats a command until we confirm its number
+                if (q > 0) {
+                    if (q <= s.getLong("ack", 0)) continue;
+                    s.edit().putLong("ack", q).apply();
+                }
+                try { run(c); } catch (JSONException | RuntimeException ignored) { }      // one bad command must not cut the link
+            }
+        }
     }
 
     private void run(JSONObject c) throws JSONException {
@@ -170,6 +245,7 @@ final class Link {
             HttpURLConnection c = (HttpURLConnection) new URL(Pairing.BASE + "/a/" + p.id).openConnection();
             c.setConnectTimeout(5000);
             c.setReadTimeout(5000);
+            c.setUseCaches(false);
             JSONObject o = new JSONObject(new String(Wire.readAll(c.getInputStream(), 4096), StandardCharsets.UTF_8));
             String ip = o.getString("ip");
             int port = o.getInt("port");

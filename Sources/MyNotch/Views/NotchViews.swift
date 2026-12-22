@@ -414,6 +414,7 @@ private struct DropZones: View {
             zone(index: 0, title: "Shelf", subtitle: "Keep it here for later", symbol: "tray.and.arrow.down.fill")
             zone(index: 1, title: "Convert", subtitle: "JPG · PNG · PDF and more", symbol: "arrow.triangle.2.circlepath.doc.on.clipboard")
             zone(index: 2, title: "AirDrop", subtitle: "Send to a nearby device", symbol: "airplayaudio")
+            if NotchViewModel.dropZones == 4 { zone(index: 3, title: "Phone", subtitle: "Goes to its Downloads", symbol: "iphone.gen3") }
         }
         .padding(.horizontal, 20)
         .padding(.top, vm.headerHeight + 6)
@@ -443,7 +444,10 @@ private struct DropZones: View {
                     group.leave()
                 }
             }
-            group.notify(queue: .main) { if !urls.isEmpty { ShelfStore.shared.airDrop(urls) } }
+            group.notify(queue: .main) {
+                guard !urls.isEmpty else { return }
+                if index == 3 { PhoneDrop.shared.send(urls) } else { ShelfStore.shared.airDrop(urls) }
+            }
             return true
         }
     }
@@ -471,7 +475,10 @@ private struct ZoneDrop: DropDelegate {
     @Binding var zone: Int?
     var perform: (Int, [NSItemProvider]) -> Bool
 
-    private func index(_ info: DropInfo) -> Int { min(2, max(0, Int(info.location.x / max(1, width() / 3)))) }
+    private func index(_ info: DropInfo) -> Int {
+        let n = NotchViewModel.dropZones
+        return min(n - 1, max(0, Int(info.location.x / max(1, width() / CGFloat(n)))))
+    }
 
     func dropEntered(info: DropInfo) { zone = index(info) }
     func dropUpdated(info: DropInfo) -> DropProposal? {

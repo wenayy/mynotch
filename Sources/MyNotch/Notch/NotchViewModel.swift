@@ -33,6 +33,8 @@ final class NotchViewModel {
     var fileDragging = false
     /// Which drop zone (0 Shelf, 1 Convert, 2 AirDrop) the pointer is over while dragging files.
     var dragZone: Int?
+    /// Shelf, Convert, AirDrop, and Phone once one is paired.
+    static var dropZones: Int { PhoneLink.shared.isPaired ? 4 : 3 }
     /// Set while another app is full screen. A phone call still shows: missing it is worse.
     var hiddenByFullscreen = false
     var hidden: Bool { hiddenByFullscreen && PhoneLink.shared.call == nil }
@@ -138,7 +140,12 @@ final class NotchViewModel {
     // MARK: Mouse
 
     func handle(_ kind: MouseKind, at p: CGPoint) {
-        guard !hidden, geometry.screenFrame.insetBy(dx: -1, dy: -1).contains(p) || isOpen || hovering else {
+        if hidden {             // full screen, and a call just ended: get out of the way of the clicks
+            if isOpen { close() }
+            hovering = false
+            return updateMouseCapture(p)
+        }
+        guard geometry.screenFrame.insetBy(dx: -1, dy: -1).contains(p) || isOpen || hovering else {
             return
         }
         let inClosed = closedHotRect.contains(p)
@@ -150,7 +157,7 @@ final class NotchViewModel {
         case .dragged:
             if isDragging && !dragStartedInside {
                 if !fileDragging && (isOpen || dragCaptureRect.contains(p)) { fileDragging = true }
-                let zone: Int? = (isOpen && openRect.contains(p)) ? min(2, max(0, Int((p.x - openRect.minX) / (openRect.width / 3)))) : nil
+                let zone: Int? = (isOpen && openRect.contains(p)) ? min(Self.dropZones - 1, max(0, Int((p.x - openRect.minX) / (openRect.width / CGFloat(Self.dropZones))))) : nil
                 if zone != dragZone { withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) { dragZone = zone } }
                 if !isOpen && dragCaptureRect.contains(p) {
                     openedByDrag = true
@@ -167,6 +174,8 @@ final class NotchViewModel {
                 close()
             } else if !isOpen && inClosed {
                 if peek == nil, let call = PhoneLink.shared.call {
+                    // The buttons only just appeared (or Hang up replaced Answer): this click was meant for something else.
+                    if -call.since.timeIntervalSinceNow < 0.8 { break }
                     switch CallRow.button(at: closedHotRect.maxX - 6 - p.x, ringing: call.state == .ringing) {
                     case .accept: PhoneLink.shared.answer()
                     case .decline: PhoneLink.shared.declineOrHangUp()
@@ -222,6 +231,11 @@ final class NotchViewModel {
         } else if !inClosed {
             cancelOpen()
         }
+    }
+
+    func callChanged() {
+        if hidden, isOpen { close() }
+        updateMouseCapture()
     }
 
     func updateMouseCapture(_ p: CGPoint = NSEvent.mouseLocation) {

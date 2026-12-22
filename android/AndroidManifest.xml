@@ -9,6 +9,9 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Optional: lets WhatsApp and similar apps open their call screen when answered from the Mac. -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- "Saved from your Mac" notices (optional), and noticing when the network changes. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- See the names and icons of the apps that notify you. -->
     <queries><intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent></queries>
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
@@ -17,7 +20,8 @@
     <application android:label="MyNotch" android:icon="@mipmap/icon" android:theme="@style/App"
         android:allowBackup="false" android:usesCleartextTraffic="true">
 
-        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask">
+        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden|fontScale|density">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -47,7 +51,14 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="*/*" />
             </intent-filter>
+            <!-- "Send to Mac" in the menu over any selected text. -->
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
         </activity>
+        <activity android:name=".RingActivity" android:exported="false" android:excludeFromRecents="true" android:taskAffinity="" android:theme="@style/App" />
 
         <service android:name=".NoteService" android:exported="true" android:label="MyNotch"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">

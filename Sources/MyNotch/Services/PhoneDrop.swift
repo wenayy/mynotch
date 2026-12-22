@@ -26,6 +26,7 @@ final class PhoneDrop {
         let id: String
         var url: URL? = nil
         var text: String? = nil
+        var sending = false                    // the Android app has been told to fetch it
         var name: String { url?.lastPathComponent ?? String((text ?? "").prefix(80)) }
     }
     private(set) var outbox: [Outgoing] = [] { didSet { let o = outbox; lock.withLock { outboxSnapshot = o } } }
@@ -40,7 +41,8 @@ final class PhoneDrop {
     @ObservationIgnored private var listener: NWListener?
     @ObservationIgnored private let queue = DispatchQueue(label: "mynotch.phonedrop")
     @ObservationIgnored private var connections: [ObjectIdentifier: Client] = [:]   // touched on `queue` only
-    @ObservationIgnored let token: String
+    @ObservationIgnored private(set) var token: String       // written on main, under `lock`
+    @ObservationIgnored let incoming = Paths.dir("Shelf").appendingPathComponent(".incoming", isDirectory: true)     // half-received files
 
     /// Permanent phone link (see link/worker.js): the Worker keeps this Mac's current IP + port so a
     /// Home Screen bookmark survives the address changing every time a phone hotspot restarts.
@@ -51,16 +53,11 @@ final class PhoneDrop {
     @ObservationIgnored private var published: (ip: String, port: UInt16, at: Date)?
     @ObservationIgnored private var publishing = false
     @ObservationIgnored private var linkTimer: Timer?
+    @ObservationIgnored private var network: NWPathMonitor?
 
     private init() {
         let d = UserDefaults.standard
-        if let t = d.string(forKey: "phoneDropToken"), t.count >= 20 { token = t } else {
-            var bytes = [UInt8](repeating: 0, count: 18)
-            _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-            token = Data(bytes).base64EncodedString().replacingOccurrences(of: "+", with: "-")
-                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-            d.set(token, forKey: "phoneDropToken")
-        }
+        if let t = d.string(forKey: "phoneDropToken"), t.count >= 20 { token = t } else { token = Self.newToken() }
         if let k = d.string(forKey: "phoneLinkKey"), k.count >= 32 { linkKey = k } else {
             var bytes = [UInt8](repeating: 0, count: 24)
             _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
@@ -68,7 +65,26 @@ final class PhoneDrop {
             d.set(linkKey, forKey: "phoneLinkKey")
         }
         linkID = SHA256.hash(data: Data(linkKey.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+        // Whatever is in there was cut off by a quit or crash.
+        try? FileManager.default.removeItem(at: incoming)
+        try? FileManager.default.createDirectory(at: incoming, withIntermediateDirectories: true)
         if d.bool(forKey: "phoneDropEnabled") { start() }
+    }
+
+    private static func newToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 18)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let t = Data(bytes).base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        UserDefaults.standard.set(t, forKey: "phoneDropToken")
+        return t
+    }
+
+    /// Locks out every saved page and paired phone. Only "Forget this phone" does this.
+    func changeToken() {
+        let t = Self.newToken()
+        lock.withLock { token = t }
+        clearOutbox()
     }
 
     // MARK: Lifecycle
@@ -122,6 +138,7 @@ final class PhoneDrop {
         listener = nil
         running = false
         linkTimer?.invalidate(); linkTimer = nil
+        network?.cancel(); network = nil
         queue.async { [weak self] in
             self?.connections.values.forEach { $0.close() }
             self?.connections.removeAll()
@@ -149,6 +166,12 @@ final class PhoneDrop {
         published = nil
         publishLink()
         // Cheap local check; it only goes online when the address changed or every 30 minutes.
+        // …and right after the network changes: a phone that is ringing needs the new address now.
+        network?.cancel()
+        let m = NWPathMonitor()
+        m.pathUpdateHandler = { [weak self] _ in for s in [0.3, 2.0] { DispatchQueue.main.asyncAfter(deadline: .now() + s) { self?.publishLink() } } }
+        m.start(queue: queue)
+        network = m
         linkTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in self?.publishLink() }
     }
 
@@ -206,6 +229,7 @@ final class PhoneDrop {
     // MARK: Connections (all on `queue`)
 
     private func accept(_ c: NWConnection) {
+        guard connections.count < 64 else { return c.cancel() }      // nobody needs more; a hostile device might try
         let client = Client(connection: c, owner: self)
         connections[ObjectIdentifier(client)] = client
         client.start(on: queue)
@@ -225,7 +249,25 @@ final class PhoneDrop {
     // MARK: Mac → phone
 
     /// Files download on the phone page; texts show there with a Copy button.
+    /// With the Android app connected, both go straight there: files to Downloads, text to its clipboard.
     func send(_ urls: [URL], texts: [String] = []) {
+        let folders = urls.filter(\.hasDirectoryPath)
+        if !folders.isEmpty {          // phones can't take a folder: send it zipped
+            let rest = urls.filter { !$0.hasDirectoryPath }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let zips = folders.compactMap(Self.zipped)
+                DispatchQueue.main.async { self.send(rest + zips, texts: texts) }
+            }
+            return
+        }
+        let phone = PhoneLink.shared
+        let texts = texts.filter { t in
+            guard !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, phone.copyToPhone(t) else { return true }
+            PeekCenter.shared.post(Peek(symbol: "doc.on.clipboard.fill", tint: .accentColor, title: "Copied to your phone", subtitle: String(t.prefix(80)),
+                                        tool: .phone, duration: 2.5, lead: "Phone", short: "Copied", tag: "phone-clip"))
+            return false
+        }
+        if urls.isEmpty && texts.isEmpty { return }
         let newID = { String(UUID().uuidString.prefix(12).lowercased()) }
         let tooLong = texts.contains { $0.utf8.count > PhoneDrop.maxTextBytes }
         var fresh = urls.filter { u in u.isFileURL && !outbox.contains { $0.url == u } }.map { Outgoing(id: newID(), url: $0) }
@@ -241,9 +283,55 @@ final class PhoneDrop {
         }
         outbox.append(contentsOf: fresh)
         if !running { start() }
+        if phone.connected, fresh.contains(where: { $0.url != nil }) {
+            resend()
+            return
+        }
+        if phone.isPaired, fresh.allSatisfy({ $0.url != nil }) {
+            PeekCenter.shared.post(Peek(symbol: "clock.fill", tint: .orange, title: "Will send when your phone connects", subtitle: fresh[0].name,
+                                        tool: .phone, duration: 3, lead: "Phone", short: "Waiting", tag: "phone-files"))
+            return
+        }
         PeekCenter.shared.post(Peek(symbol: "arrow.up.forward.app.fill", tint: .accentColor,
                                     title: fresh.count == 1 ? "Ready on your phone" : "\(fresh.count) items ready on your phone",
                                     subtitle: "Open the MyNotch page on your phone", tool: .shelf, duration: 3, short: "On phone"))
+    }
+
+    /// Tells the Android app to fetch every file still waiting. Also runs after each reconnect; the app ignores repeats.
+    func resend() {
+        let waiting = outbox.filter { $0.url != nil }
+        guard PhoneLink.shared.connected, !waiting.isEmpty else { return }
+        let news = waiting.contains { !$0.sending }
+        for i in outbox.indices where outbox[i].url != nil { outbox[i].sending = true }
+        for o in waiting {
+            let size = (try? o.url!.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            PhoneLink.shared.send(["c": "get", "id": o.id, "name": o.name, "size": size], ttl: 60)
+        }
+        guard news else { return }
+        PeekCenter.shared.post(Peek(symbol: "arrow.up", tint: .accentColor, title: waiting.count == 1 ? "Sending \(waiting[0].name)" : "Sending \(waiting.count) files",
+                                    subtitle: nil, tool: .phone, duration: 3, lead: "Phone", short: "Sending…", tag: "phone-files"))
+    }
+
+    func delivered(_ id: String, ok: Bool, why: String?) {
+        guard let o = outbox.first(where: { $0.id == id }) else { return }
+        outbox.removeAll { $0.id == id }
+        let more = outbox.contains { $0.sending }
+        if ok, more { return }                 // one alert for the lot
+        PeekCenter.shared.post(ok ? Peek(symbol: "checkmark", tint: .callGreen, title: "\(o.name) is on your phone", subtitle: "In Downloads › MyNotch", tool: .phone,
+                                         duration: 3.5, sound: NSSound.Name("Pop"), lead: "Phone", short: "Received", tag: "phone-files")
+                                  : Peek(symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Couldn't send \(o.name)", subtitle: why ?? "Try again", tool: .phone,
+                                         duration: 5, lead: "Phone", short: "Not sent", tag: "phone-files"))
+    }
+
+    private static func zipped(_ folder: URL) -> URL? {
+        var out: URL?
+        NSFileCoordinator().coordinate(readingItemAt: folder, options: .forUploading, error: nil) { tmp in
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mynotch-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dest = dir.appendingPathComponent(folder.lastPathComponent + ".zip")
+            if (try? FileManager.default.copyItem(at: tmp, to: dest)) != nil { out = dest }
+        }
+        return out
     }
 
     func unsend(_ id: String) { outbox.removeAll { $0.id == id } }
@@ -294,7 +382,7 @@ final class PhoneDrop {
 
     fileprivate func isValid(token t: Substring) -> Bool {
         // Constant-time compare so the token can't be guessed byte by byte.
-        let a = Array(t.utf8), b = Array(token.utf8)
+        let a = Array(t.utf8), b = Array(lock.withLock { token }.utf8)
         guard a.count == b.count else { return false }
         return zip(a, b).reduce(0) { $0 | ($1.0 ^ $1.1) } == 0
     }
@@ -320,6 +408,7 @@ private final class Client {
     private var remaining = 0
     private var sink: FileHandle?
     private var sinkURL: URL?
+    private var finalName = ""
     private var textBody: Data?
     private var isLink = false          // body is a sealed PhoneLink message, not clipboard text
     private var timer: DispatchSourceTimer?
@@ -373,7 +462,7 @@ private final class Client {
             headers[l[..<i].lowercased()] = l[l.index(after: i)...].trimmingCharacters(in: .whitespaces)
         }
         let pathAndQuery = target.split(separator: "?", maxSplits: 1)
-        let path = pathAndQuery[0].split(separator: "/")
+        let path = (pathAndQuery.first ?? "").split(separator: "/")        // "?" alone splits into nothing
         let query = pathAndQuery.count > 1 ? String(pathAndQuery[1]) : ""
 
         // /l – the Android app. The body authenticates itself (see PhoneLink), so no token here.
@@ -399,7 +488,7 @@ private final class Client {
                 guard let d = owner.iconPNG(px) else { return respond(404, "Not found") }
                 return respondData(d, type: "image/png")
             case "manifest.json":
-                let base = "/d/\(owner.token)"
+                let base = "/d/\(path[1])"
                 let m: [String: Any] = ["name": "MyNotch", "short_name": "MyNotch", "start_url": base, "scope": base + "/",
                          "display": "standalone", "background_color": "#000000", "theme_color": "#000000",
                          "icons": [["src": base + "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"],
@@ -437,7 +526,10 @@ private final class Client {
             guard len <= PhoneDrop.maxFileBytes else { return respond(413, "File too large (2 GB max)") }
             var name = "From iPhone"
             for kv in query.split(separator: "&") where kv.hasPrefix("name=") { name = String(kv.dropFirst(5)) }
-            let url = ShelfStore.shared.uniqueURL(for: PhoneDrop.sanitize(name.replacingOccurrences(of: "+", with: " ")))
+            if let free = (try? owner.incoming.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage,
+               free > 0, free < Int64(len) + 500_000_000 { return respond(507, "Disk full") }
+            finalName = PhoneDrop.sanitize(name.replacingOccurrences(of: "+", with: " "))
+            let url = owner.incoming.appendingPathComponent(UUID().uuidString)
             guard FileManager.default.createFile(atPath: url.path, contents: nil),
                   let h = try? FileHandle(forWritingTo: url) else { return respond(500, "Can't write file") }
             sink = h; sinkURL = url; remaining = len
@@ -468,8 +560,10 @@ private final class Client {
     private func complete() {
         if let sink, let url = sinkURL {
             try? sink.close(); self.sink = nil
-            owner?.deliver(file: url)
+            let dest = ShelfStore.shared.uniqueURL(for: finalName)
+            guard (try? FileManager.default.moveItem(at: url, to: dest)) != nil else { return fail(500, "Can't write file") }
             sinkURL = nil
+            owner?.deliver(file: dest)
         } else if isLink, let body = textBody {
             let q = owner?.linkQueue
             DispatchQueue.main.async {

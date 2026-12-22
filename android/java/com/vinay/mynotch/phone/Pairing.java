@@ -45,7 +45,15 @@ final class Pairing {
 
     void save(Context c) {
         String k = Base64.encodeToString(key, Base64.URL_SAFE | Base64.NO_PADDING | Base64.NO_WRAP);
-        prefs(c).edit().clear().putString("id", id).putString("secret", token + "." + k).apply();
+        prefs(c).edit().clear().putString("id", id).putString("secret", token + "." + k).putBoolean("fresh", true).apply();
+    }
+
+    /** Random name for this install, so a Mac listens to one phone at a time. Outlives re-pairing. */
+    static synchronized String device(Context c) {
+        SharedPreferences p = c.getSharedPreferences("device", Context.MODE_PRIVATE);
+        String d = p.getString("id", null);
+        if (d == null) p.edit().putString("id", d = Wire.requestId()).apply();
+        return d;
     }
 
     static void forget(Context c) { prefs(c).edit().clear().apply(); }

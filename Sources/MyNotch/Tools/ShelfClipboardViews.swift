@@ -598,6 +598,7 @@ private struct PhoneDropPanel: View {
                             pb.setString(drop.url?.absoluteString ?? "", forType: .string)
                         }
                         PillButton(title: "Turn off", symbol: "power") { drop.stop() }
+                            .help(PhoneLink.shared.isPaired ? "Also stops calls and notifications from your phone" : "Stop receiving")
                         if drop.receiving > 0 {
                             ProgressView().controlSize(.small)
                             Text("Receiving \(drop.receiving)…").font(.system(size: 10)).foregroundStyle(Theme.secondary)

@@ -3,9 +3,13 @@ package com.vinay.mynotch.phone;
 import android.app.Notification;
 import android.app.PendingIntent;
 import android.app.RemoteInput;
+import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -13,6 +17,7 @@ import android.graphics.drawable.Drawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Parcelable;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.util.Base64;
@@ -34,10 +39,22 @@ public final class NoteService extends NotificationListenerService implements Li
     private final Set<String> iconsSent = new HashSet<>();
     private Link link;
     Calls calls;
+    private Inbox inbox;
+    Finder finder;
+    private final BroadcastReceiver moments = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) { if (link != null) link.maybeBack(); }
+    };
 
     @Override public void onListenerConnected() {
         if (link != null) return;
-        calls = new Calls(this, e -> { if (link != null) link.send(e); });
+        calls = new Calls(this, this::showing, e -> { if (link != null) link.send(e); });
+        inbox = new Inbox(this, e -> { Link l = link; if (l != null) l.send(e); });
+        finder = new Finder(this, () -> tell("ringstop", 0));
+        // Good moments to look for the Mac again.
+        IntentFilter f = new IntentFilter(Intent.ACTION_SCREEN_ON);
+        f.addAction("android.net.conn.CONNECTIVITY_CHANGE");
+        f.addAction("android.net.wifi.WIFI_AP_STATE_CHANGED");
+        if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(moments, f, RECEIVER_EXPORTED); else registerReceiver(moments, f);
         link = new Link(this, this);
         live = this;
         link.start();
@@ -52,7 +69,7 @@ public final class NoteService extends NotificationListenerService implements Li
 
     private void shutDown() {
         if (live == this) live = null;
-        if (link != null) link.stop();
+        if (link != null) { link.stop(); unregisterReceiver(moments); finder.stop(); }
         link = null;
     }
 
@@ -66,13 +83,26 @@ public final class NoteService extends NotificationListenerService implements Li
         try {
             JSONObject o = describe(n, ranking);
             if (o == null) return;
-            String content = o.getString("title") + "\n" + o.getString("text");
+            String content = content(n, o);
             synchronized (sent) { if (content.equals(sent.put(n.getKey(), content))) return; }
             JSONObject icons = new JSONObject();
             addIcon(n.getPackageName(), icons);
             if (icons.length() > 0) o.put("icons", icons);
             link.send(o.put("e", "note"));
-        } catch (JSONException ignored) { }
+        } catch (JSONException | RuntimeException ignored) { }      // another app's odd notification must not stop the rest
+    }
+
+    /** What has to change for a repeat post to count as news. The time catches someone sending "ok" twice. */
+    private static String content(StatusBarNotification s, JSONObject o) throws JSONException {
+        Parcelable[] m = s.getNotification().extras.getParcelableArray(Notification.EXTRA_MESSAGES);
+        long at = m != null && m.length > 0 && m[m.length - 1] instanceof Bundle ? ((Bundle) m[m.length - 1]).getLong("time") : 0;
+        return at + "\n" + o.getString("title") + "\n" + o.getString("text");
+    }
+
+    private StatusBarNotification[] showing() { try { return getActiveNotifications(); } catch (RuntimeException e) { return null; } }
+
+    private void tell(String what, long q) {
+        try { if (link != null) link.send(new JSONObject().put("e", what).put("q", q)); } catch (JSONException ignored) { }
     }
 
     @Override public void onNotificationRemoved(StatusBarNotification n) {
@@ -82,23 +112,23 @@ public final class NoteService extends NotificationListenerService implements Li
         try { link.send(new JSONObject().put("e", "gone").put("key", n.getKey())); } catch (JSONException ignored) { }
     }
 
+    @Override public boolean urgent() { return calls.ringing(); }
+
     @Override public JSONObject snapshot() throws JSONException {
         JSONArray notes = new JSONArray();
-        JSONObject icons = new JSONObject();
-        synchronized (iconsSent) { iconsSent.clear(); }
         StatusBarNotification[] all = getActiveNotifications();
         RankingMap ranking = getCurrentRanking();
         Map<String, String> now = new HashMap<>();
         if (all != null) for (StatusBarNotification n : all) {
             if (Calls.isCall(n.getNotification())) continue;
-            JSONObject o = describe(n, ranking);
+            JSONObject o;
+            try { o = describe(n, ranking); } catch (RuntimeException e) { continue; }
             if (o == null || notes.length() >= 60) continue;
             notes.put(o);
-            now.put(n.getKey(), o.getString("title") + "\n" + o.getString("text"));
-            addIcon(n.getPackageName(), icons);
+            now.put(n.getKey(), content(n, o));
         }
         synchronized (sent) { sent.clear(); sent.putAll(now); }
-        JSONObject m = new JSONObject().put("notes", notes).put("icons", icons);
+        JSONObject m = new JSONObject().put("notes", notes);        // the Mac asks for icons it lacks
         JSONObject call = calls.current();
         return call == null ? m : m.put("call", call);
     }
@@ -168,25 +198,44 @@ public final class NoteService extends NotificationListenerService implements Li
 
     // MARK: Mac → phone
 
-    @Override public void command(JSONObject c) { main.post(() -> { try { execute(c); } catch (Exception ignored) { } }); }
+    @Override public void command(JSONObject c) { main.post(() -> {
+        try { if (execute(c)) return; } catch (Exception ignored) { }
+        tell("fail", c.optLong("q"));
+    }); }
 
-    private void execute(JSONObject c) throws Exception {
+    /** False if it could not be done, so the Mac can say so. */
+    private boolean execute(JSONObject c) throws Exception {
+        if (link == null) return false;
         switch (c.getString("c")) {
-            case "answer": calls.answer(c.getString("id")); return;
-            case "decline": case "hangup": calls.end(c.getString("id")); return;
-            case "dismiss": cancelNotification(c.getString("key")); return;
+            case "answer": calls.answer(c.getString("id")); return true;
+            case "decline": case "hangup": calls.end(c.getString("id")); return true;
+            case "dismiss": cancelNotification(c.getString("key")); return true;
+            case "get": inbox.fetch(c.getString("id"), c.getString("name"), c.getLong("size")); return true;
+            case "ring": finder.start(); return true;
+            case "ringstop": finder.stop(); return true;
+            case "clip":
+                getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("From your Mac", c.getString("text")));
+                return true;
+            case "icons":
+                JSONObject icons = new JSONObject();
+                JSONArray pkgs = c.getJSONArray("pkgs");
+                synchronized (iconsSent) { for (int i = 0; i < pkgs.length(); i++) iconsSent.remove(pkgs.getString(i)); }
+                for (int i = 0; i < pkgs.length(); i++) addIcon(pkgs.getString(i), icons);
+                link.send(new JSONObject().put("e", "icons").put("icons", icons));
+                return true;
         }
         StatusBarNotification[] found = getActiveNotifications(new String[]{c.getString("key")});
-        if (found == null || found.length == 0) return;
+        if (found == null || found.length == 0) return false;
         Notification.Action a = found[0].getNotification().actions[c.getInt("i")];
-        if (c.getString("c").equals("action")) { fire(this, a.actionIntent); return; }
+        if (c.getString("c").equals("action")) { fire(this, a.actionIntent); return true; }
         RemoteInput input = replyInput(a);
-        if (!c.getString("c").equals("reply") || input == null) return;
+        if (!c.getString("c").equals("reply") || input == null) return false;
         Bundle results = new Bundle();
         results.putCharSequence(input.getResultKey(), c.getString("text"));
         Intent fill = new Intent();
         RemoteInput.addResultsToIntent(a.getRemoteInputs(), fill, results);
         a.actionIntent.send(this, 0, fill);
+        return true;
     }
 
     private static RemoteInput replyInput(Notification.Action a) {
@@ -198,7 +247,7 @@ public final class NoteService extends NotificationListenerService implements Li
     static void fire(Context c, PendingIntent p) throws PendingIntent.CanceledException {
         if (android.os.Build.VERSION.SDK_INT >= 34) {
             android.app.ActivityOptions o = android.app.ActivityOptions.makeBasic();
-            o.setPendingIntentBackgroundActivityStartMode(android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
+            o.setPendingIntentBackgroundActivityStartMode(android.os.Build.VERSION.SDK_INT >= 36 ? 3 /* ALLOW_ALWAYS */ : android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED);
             p.send(c, 0, null, null, null, null, o.toBundle());
         } else p.send();
     }

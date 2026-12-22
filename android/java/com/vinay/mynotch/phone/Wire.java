@@ -67,7 +67,7 @@ final class Wire {
             int code = c.getResponseCode();
             if (code == 403) throw new Rejected();
             if (code != 200) throw new IOException("HTTP " + code);
-            return open(key, readAll(c.getInputStream(), 1 << 20));
+            return open(key, readAll(c.getInputStream(), 4 << 20));
         } finally {
             if (current != null) current.compareAndSet(c, null);
             c.disconnect();

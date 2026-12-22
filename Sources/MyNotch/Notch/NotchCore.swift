@@ -79,6 +79,8 @@ struct Peek: Identifiable, Equatable {
     var art: Art = .symbol
     /// Alerts about the same thing replace each other instead of queueing up (a chat's next message).
     var tag: String? = nil
+    /// Phone messages waiting their turn share one alert; these are the ones it stands for.
+    var bundle: [String] = []
 
     /// One line shown on hover: whatever the row doesn't already say.
     var detail: String? {
@@ -103,6 +105,9 @@ struct Peek: Identifiable, Equatable {
              duration: 5, sound: NSSound.Name("Purr"), lead: "Water", short: "Take a sip", art: .water)
     }
 
+    /// A notification from the phone (its tag is Android's key), as opposed to news about files.
+    var isMessage: Bool { tool == .phone && (tag?.contains("|") ?? false) }
+
     var label: String {
         let s = short ?? title
         return s.count > 24 ? String(s.prefix(23)) + "…" : s
@@ -121,31 +126,39 @@ final class PeekCenter {
     func post(_ peek: Peek) {
         DispatchQueue.main.async {
             let sameThing = peek.tag != nil && self.current?.tag == peek.tag
-            if let s = peek.sound, AppSettings.shared.playSounds, !sameThing { NSSound(named: s)?.play() }
-            if self.current == nil || sameThing { self.show(peek) }
-            else if let t = peek.tag, let i = self.queue.firstIndex(where: { $0.tag == t }) { self.queue[i] = peek }
-            else {
-                if self.queue.count < 4 { self.queue.append(peek) }
-            }
+            if sameThing || (self.current == nil && self.queue.isEmpty) { return self.show(peek, silent: sameThing) }
+            if let t = peek.tag, let i = self.queue.firstIndex(where: { $0.tag == t }) { self.queue[i] = peek }
+            else if peek.isMessage, let i = self.queue.firstIndex(where: { $0.isMessage || !$0.bundle.isEmpty }) { self.queue[i] = Self.merge(self.queue[i], peek) }
+            else if self.queue.count < 8 { self.queue.append(peek) }
         }
+    }
+
+    /// Twenty chats at once become "Riya…" and then "19 new messages", not two minutes of alerts.
+    private static func merge(_ a: Peek, _ b: Peek) -> Peek {
+        var all = a.bundle.isEmpty ? [a.tag!] : a.bundle
+        if !all.contains(b.tag!) { all.append(b.tag!) }
+        return Peek(symbol: "bell.fill", tint: .white, title: "\(all.count) new messages", subtitle: "Latest from \(b.title)", tool: .phone, duration: 5,
+                    sound: b.sound, lead: "Phone", short: "\(all.count) new", bundle: all)
     }
 
     func dismiss() {
         hideWork?.cancel()
         withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) { current = nil }
-        if !queue.isEmpty {
-            let next = queue.removeFirst()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { self.show(next) }
+        guard !queue.isEmpty else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {       // taken off the queue only now, or a post in between would swallow it
+            if self.current == nil, !self.queue.isEmpty { self.show(self.queue.removeFirst()) }
         }
     }
 
     func withdraw(tag: String) {
-        queue.removeAll { $0.tag == tag }
+        for i in queue.indices { queue[i].bundle.removeAll { $0 == tag } }
+        queue.removeAll { $0.tag == tag || ($0.tag == nil && $0.title.hasSuffix("new messages") && $0.bundle.isEmpty) }
         if current?.tag == tag { dismiss() }
     }
 
-    private func show(_ peek: Peek) {
+    private func show(_ peek: Peek, silent: Bool = false) {
         hideWork?.cancel()
+        if let s = peek.sound, !silent, AppSettings.shared.playSounds { NSSound(named: s)?.play() }
         withAnimation(.spring(response: 0.42, dampingFraction: 0.76)) { current = peek }
         let w = DispatchWorkItem { [weak self] in self?.dismiss() }
         hideWork = w

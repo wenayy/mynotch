@@ -45,14 +45,15 @@ Live Claude Code &amp; Codex limits, your apps, music, clipboard, shelf, file co
 
 ### Android phone
 
-Open the **Phone** tab, scan the code with the phone's camera, install the app from the page that opens, then tap **Connect**.
+- **Calls** — see who's calling and answer, decline or hang up from the notch, for normal calls and apps like WhatsApp. The sound stays on the phone or its headset.
+- **Notifications** — messages pop up in the notch even on Do Not Disturb, the rest wait quietly in the Phone tab. Reply, use their buttons, or clear them on both. Per app: Automatic, Always alert, List only or Never send.
+- **Files both ways, 2 GB each** — phone: Share → MyNotch. Mac: drag onto the notch → Phone, and they land in the phone's Downloads. Folders arrive zipped.
+- **Text both ways** — Mac: Send to phone puts it on the phone's clipboard. Phone: select text → Send to Mac.
+- **Ring my phone**, even on silent.
 
-- **Calls** — see who's calling and answer, decline or hang up from the notch. The sound stays on the phone or its headset.
-- **Notifications** — messages pop up in the notch, the rest wait quietly in the Phone tab. Per app: Automatic, Always alert, List only or Never send.
-- **Files both ways** — on the phone, Share → MyNotch sends videos, photos, PDFs or anything else (2 GB each) to the Shelf. On the Mac, right-click a Shelf item → Send to phone.
-- Calls and notifications go directly over your hotspot or Wi-Fi, sealed with AES-256. A small Cloudflare Worker (`link/`) only stores the Mac's local address.
+**Set up:** connect the phone by USB with USB debugging on and run `./scripts/android.sh install` (needs the Android SDK, no Gradle). Then open the **Phone** tab, scan the code with the phone's camera and tap **Connect**. The page behind the code also has the app as a download, but in some countries Google blocks any app that reads notifications when it comes from a browser.
 
-Build the app with `./scripts/android.sh` (needs the Android SDK, no Gradle), then deploy `link/` with `npx wrangler deploy`.
+Calls, notifications and copied text go directly over your hotspot or Wi-Fi, sealed with AES-256; files go directly too, protected by the Wi-Fi's own encryption. A small Cloudflare Worker (`link/`, deploy with `npx wrangler deploy`) only stores the Mac's local address, so the link survives address changes.
 
 ### 🗂 Everything else
 

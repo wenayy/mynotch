@@ -12,11 +12,24 @@
 //   GET  /p/<id>                   pairing page for the Android app; #<token>.<key> never leaves the phone
 //   GET  /mynotch.apk              the Android app (static file, built by scripts/android.sh)
 import ICON from "./icon.js";
+import { DurableObject } from "cloudflare:workers";
 
 const ID = /^[0-9a-f]{32}$/;
 // Lets Android open /p/ links straight in the app. Fingerprint of the key that signs the APK.
 const APP = { package_name: "com.vinay.mynotch.phone", sha256_cert_fingerprints: ["38:98:91:FE:B5:F5:5F:62:DD:20:17:7E:3E:AC:B2:53:E1:EE:24:89:71:8A:01:25:57:1D:95:6C:1B:4D:44:B8"] };
 const TTL = 60 * 60 * 24 * 60; // forget a Mac that hasn't reported in 60 days
+
+// One Mac's address. A Durable Object, because reads are always current: KV kept serving the old
+// address for up to a minute after a change, long enough to miss a phone call.
+export class Address extends DurableObject {
+  async set(a) {
+    await this.ctx.storage.put("a", a);
+    await this.ctx.storage.setAlarm(Date.now() + TTL * 1000);
+  }
+  async get() { return (await this.ctx.storage.get("a")) || null; }
+  async alarm() { await this.ctx.storage.deleteAll(); }
+}
+const address = (env, id) => env.ADDRESS.get(env.ADDRESS.idFromName(id));
 
 async function idFor(key) {
   const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(key));
@@ -49,13 +62,13 @@ export default {
       if (!privateIPv4(ip)) return json({ error: "bad ip" }, 400);
       if (!Number.isInteger(port) || port < 1024 || port > 65535) return json({ error: "bad port" }, 400);
       const id = await idFor(key);
-      await env.LINKS.put(id, JSON.stringify({ ip, port, t: Date.now() }), { expirationTtl: TTL });
+      await address(env, id).set({ ip, port, t: Date.now() });
       return json({ id });
     }
 
     if (req.method === "GET" && p[0] === "a" && ID.test(p[1] || "")) {
-      const v = await env.LINKS.get(p[1]);
-      return v ? json(JSON.parse(v)) : json({ error: "unknown" }, 404);
+      const v = await address(env, p[1]).get() || await env.LINKS.get(p[1], "json");      // KV: Macs that last reported before 1.2
+      return v ? json(v) : json({ error: "unknown" }, 404);
     }
 
     if (req.method === "GET" && p[0] === "m" && ID.test(p[1] || "") && p.length === 2) {
@@ -132,11 +145,13 @@ h2{font-size:18px;margin:0 0 4px}
 section{margin:0 0 28px}section p{font-size:15px;margin:0 0 12px}
 a{display:flex;align-items:center;justify-content:center;min-height:52px;border-radius:26px;text-decoration:none;font-weight:600}
 a:focus-visible{outline:3px solid #f5f5f7;outline-offset:3px}
+details{margin-top:14px;color:#a1a1a6;font-size:15px}summary{color:#f5f5f7;padding:8px 0}code{color:#f5f5f7}
 .go{background:#d97757;color:#000}.get{background:#2c2c2e;color:#f5f5f7}
 </style></head><body><main>
 <img src="/icon.png" alt=""><h1 id="h">See your calls and messages in your Mac's notch</h1><p id="m">Two steps, once.</p>
 <div id="steps">
-<section><h2>1. Install the app</h2><p>Android asks you to allow installs from your browser. Then open the download.</p><a class="get" href="/mynotch.apk">Download MyNotch for Android</a></section>
+<section><h2>1. Install the app</h2><p>Open the download and allow installs from your browser if Android asks.</p><a class="get" href="/mynotch.apk">Download MyNotch for Android</a>
+<details><summary>"App blocked to protect your device"?</summary><p>In some countries, India included, Google blocks every app that reads notifications when it comes from a browser. Install it from your Mac by USB cable instead: turn on USB debugging on the phone, then run <code>./scripts/android.sh install</code> in the MyNotch project. Leave Play Protect on.</p></details></section>
 <section><h2>2. Connect</h2><p>Come back to this page after installing.</p><a class="go" id="go">Connect this phone</a></section>
 </div></main><script>
 (()=>{
