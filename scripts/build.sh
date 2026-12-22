@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 APP="$ROOT/build/MyNotch.app"
-VERSION="1.3.0"
+VERSION="1.4.0"
 BUILD_NUM=$(date +%Y%m%d%H%M)
 # The macOS 27.2+ SDK makes SwiftUI's @State a macro whose plugin only ships with full Xcode;
 # with Command Line Tools alone, build against the newest older SDK that's installed.
@@ -50,7 +50,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
-  <key>NSLocalNetworkUsageDescription</key><string>MyNotch receives photos, files and text you send from your iPhone on the same Wi-Fi.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>MyNotch receives calls, notifications, files and text from your phone on the same Wi-Fi or hotspot.</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticTermination</key><false/>
   <key>NSSupportsSuddenTermination</key><false/>
@@ -72,7 +72,8 @@ PLIST
 
 echo "▸ Signing (ad-hoc)…"
 codesign --force --sign - --timestamp=none "$APP/Contents/Resources/libMediaBridge.dylib"
-codesign --force --sign - --timestamp=none --identifier com.vinay.mynotch -r='designated => identifier "com.vinay.mynotch"' "$APP"
+# Hardened runtime: other programs can't load code into MyNotch or read its memory, where the phone's key is.
+codesign --force --sign - --timestamp=none --options runtime --entitlements "$ROOT/scripts/MyNotch.entitlements" --identifier com.vinay.mynotch -r='designated => identifier "com.vinay.mynotch"' "$APP"
 codesign --verify --deep --strict "$APP" && echo "✓ Built $APP"
 
 if [[ "${1:-}" == "install" ]]; then

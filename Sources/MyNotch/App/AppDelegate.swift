@@ -166,7 +166,7 @@ enum URLRouter {
                 case "failed", "error": return ("xmark.octagon.fill", .red, "failed")
                 case "waiting": return ("hand.raised.fill", .yellow, "needs you")
                 case "started", "running": return ("hourglass", .blue, "started")
-                default: return ("checkmark.circle.fill", .green, "done")
+                default: return ("flag.checkered", .white, "done")
                 }
             }()
             PeekCenter.shared.post(Peek(symbol: symbol, tint: tint, title: "\(title) \(word)",

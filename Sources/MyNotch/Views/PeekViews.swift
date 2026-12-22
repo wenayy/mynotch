@@ -97,6 +97,7 @@ struct PeekGlyph: View {
         switch peek.art {
         case .spark: SparkGlyph(color: peek.tint, on: drawn)
         case .prompt: PromptGlyph(color: peek.tint, on: drawn)
+        case .toPhone, .onPhone: PhoneGlyph(picture: peek.image, color: peek.tint, arrived: peek.art == .onPhone, on: drawn, line: size * 0.075)
         case .water: WaterGlyph(on: drawn, still: reduceMotion, line: size * 0.075)
         case .symbol:
             if let img = peek.image {
@@ -176,6 +177,35 @@ private struct PromptGlyph: View {
                 .stroke(Color.white.opacity(0.9), style: StrokeStyle(lineWidth: line, lineCap: .round))
                 .opacity(on ? 1 : 0)
             }
+        }
+    }
+}
+
+/// A phone whose screen fills with what was sent: halfway while it's on its way, all of it once it's there.
+private struct PhoneGlyph: View {
+    var picture: NSImage?
+    var color: Color
+    var arrived: Bool
+    var on: Bool
+    var line: CGFloat
+
+    var body: some View {
+        GeometryReader { g in
+            let h = g.size.height - line, w = (h * 0.6).rounded(), r = h * 0.17
+            ZStack(alignment: .bottom) {
+                Group {
+                    if let picture { Image(nsImage: picture).resizable().aspectRatio(contentMode: .fill) }
+                    else { LinearGradient(colors: [color.opacity(0.75), color], startPoint: .top, endPoint: .bottom) }
+                }
+                .frame(width: w, height: h)
+                .clipped()
+                .offset(y: arrived ? (on ? 0 : h * 0.5) : (on ? h * 0.5 : h))
+            }
+            .frame(width: w, height: h)
+            .clipShape(RoundedRectangle(cornerRadius: r, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: r, style: .continuous).stroke(Color.white.opacity(0.9), lineWidth: line))
+            .overlay(alignment: .top) { Capsule().fill(Color.white.opacity(0.9)).frame(width: w * 0.32, height: line).padding(.top, line * 1.3) }
+            .position(x: g.size.width / 2, y: g.size.height / 2)
         }
     }
 }

@@ -6,7 +6,7 @@ import SystemConfiguration
 /// The Android companion app: phone notifications and calls in the notch.
 ///
 /// The phone always dials the Mac (POST /l on PhoneDrop's server). Bodies both ways are JSON sealed
-/// with AES-256-GCM under a key that only ever travels in the pairing QR code, so nobody else on the
+/// with AES-256-GCM under a key only the two of them know (see PhoneSeal), so nobody else on the
 /// Wi-Fi can read notifications or answer calls. One `poll` request is always parked here; the Mac
 /// answers it when it has a command (answer, reply, dismiss…). Everything below runs on the main thread.
 @Observable
@@ -41,10 +41,19 @@ final class PhoneLink {
         var id: String { rawValue }
         var title: String {
             switch self {
-            case .auto: "Automatic"
-            case .alert: "Always alert"
-            case .quiet: "List only"
-            case .off: "Never send"
+            case .auto: "Important ones"
+            case .alert: "All of them"
+            case .quiet: "None, just list"
+            case .off: "Blocked"
+            }
+        }
+        /// As an answer to "Which Reddit notifications pop up?"
+        func answer(_ app: String) -> String {
+            switch self {
+            case .auto: "Important ones: messages, missed calls, reminders"
+            case .alert: "All of them"
+            case .quiet: "None, just list them here"
+            case .off: "Block \(app): nothing leaves the phone"
             }
         }
     }
@@ -72,7 +81,7 @@ final class PhoneLink {
     private(set) var contacts: (query: String, list: [Contact]) = ("", [])
     private(set) var canText = false               // SMS allowed in the phone app
     private(set) var canSearch = false             // contacts allowed there
-    struct Outgoing: Equatable { enum State: Equatable { case sending, sent, failed(String) }; var id: String; var name: String; var state: State }
+    struct Outgoing: Equatable { enum State: Equatable { case sending, confirm, sent, failed(String) }; var id: String; var name: String; var state: State }
     private(set) var texting: Outgoing?
 
     var isPaired: Bool { deviceName != nil }
@@ -81,9 +90,16 @@ final class PhoneLink {
 
     /// Commands stay here until the phone says it has them, so a dropped connection can't lose one.
     /// `q` only ever rises; the phone skips numbers it has already done.
-    private struct Command { var q: Int; var body: [String: Any]; var expires: Date; var replyTo: String?; var sent = false }
+    private struct Command { var q: Int; var body: [String: Any]; var expires: Date; var replyTo: String? }
 
-    @ObservationIgnored private var keyData: Data
+    @ObservationIgnored private var seal: PhoneSeal?                               // the paired phone's key
+    /// A phone that just proved it saw the code. It becomes the phone once it speaks with its new key.
+    @ObservationIgnored private var newcomer: (seal: PhoneSeal, dev: String, name: String)?
+    private(set) var code: Data?                                                   // the secret in the QR on screen: works once
+    @ObservationIgnored private var codeUntil = Date.distantPast
+    /// The never-changing key from before 1.4. Good for one thing: agreeing on a proper one.
+    @ObservationIgnored private var oldKey = UserDefaults.standard.string(forKey: "phonePairKey").flatMap { Data(base64Encoded: $0) }
+    @ObservationIgnored private let launched = Date()
     @ObservationIgnored private var seen: [String: Date] = [:]                     // request ids, against replays
     @ObservationIgnored private var parked: (id: String, reply: (Data?) -> Void, work: DispatchWorkItem, at: Date)?
     @ObservationIgnored private var commands: [Command] = []
@@ -111,14 +127,7 @@ final class PhoneLink {
     }()
 
     private init() {
-        if let s = UserDefaults.standard.string(forKey: "phonePairKey"), let k = Data(base64Encoded: s), k.count == 32 { keyData = k }
-        else { keyData = Self.newKey() }
-    }
-
-    private static func newKey() -> Data {
-        let k = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-        UserDefaults.standard.set(k.base64EncodedString(), forKey: "phonePairKey")
-        return k
+        seal = UserDefaults.standard.string(forKey: "phoneKey").flatMap { Data(base64Encoded: $0) }.map(PhoneSeal.init)
     }
 
     private static func stored<T: Decodable>(_ key: String, _ fallback: T) -> T {
@@ -128,49 +137,93 @@ final class PhoneLink {
 
     // MARK: Pairing
 
-    /// QR content. Token and key sit after the `#`, which browsers never send to the server.
+    /// QR content. Everything secret sits after the `#`, which browsers never send to the server.
     var pairURL: URL? {
         let drop = PhoneDrop.shared
-        guard drop.running, drop.linkReady else { return nil }
-        let k = keyData.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+        guard drop.running, drop.linkReady, let code else { return nil }
+        let k = code.base64EncodedString().replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-        return URL(string: "\(PhoneDrop.linkBase)/p/\(drop.linkID)#\(drop.token).\(k)")
+        return URL(string: "\(PhoneDrop.linkBase)/p/\(drop.linkID)#\(drop.browser ? drop.token : "-").\(k)")
     }
 
-    /// Forgets the phone and changes both secrets, so nothing it saved can connect again.
+    /// Call while the code is on screen. It keeps working for 20 minutes after: installing the app comes in between.
+    func showCode() {
+        if code == nil || codeUntil < Date() { code = PhoneSeal.random(32) }
+        codeUntil = Date().addingTimeInterval(20 * 60)
+    }
+
+    /// Forgets the phone and every secret, so nothing it saved can connect again.
     func unpair() {
-        keyData = Self.newKey()
+        seal = nil; newcomer = nil; code = nil; oldKey = nil
         PhoneDrop.shared.changeToken()
         deviceName = nil; battery = nil; lastContact = nil; connected = false; synced = false; owner = nil
         notes = []; commands = []; replies = [:]; sentReplies = [:]; lastCallAt = 0; askedIcons = []; apps = [:]; rules = [:]
         setCall(nil); stopFinding(); canText = false; canSearch = false; texting = nil; contacts = ("", [])
-        for k in ["phoneName", "phoneDevice", "phoneApps", "phoneRules"] { UserDefaults.standard.removeObject(forKey: k) }
+        for k in ["phoneName", "phoneDevice", "phoneApps", "phoneRules", "phoneKey", "phonePairKey"] { UserDefaults.standard.removeObject(forKey: k) }
         release([])
+    }
+
+    /// A phone scanned the code. Answers with our half of the new key; nothing changes until the phone uses it.
+    private func meet(_ msg: [String: Any], _ secret: PhoneSeal, _ id: String) -> Data? {
+        guard let dev = msg["dev"] as? String, let pub = (msg["pub"] as? String).flatMap({ Data(base64Encoded: $0) }),
+              let key = PhoneSeal.agree(with: pub, secret: secret.root) else { return nil }
+        newcomer = (PhoneSeal(root: key.root), dev, String((msg["device"] as? String ?? "Android phone").prefix(60)))
+        return secret.seal(["n": id, "t": Self.clock, "mac": Self.macName, "pub": key.pub.base64EncodedString()])
+    }
+
+    private func welcome(_ n: (seal: PhoneSeal, dev: String, name: String)) {
+        let same = owner == n.dev
+        seal = n.seal; newcomer = nil; code = nil; oldKey = nil; owner = n.dev; deviceName = n.name
+        let d = UserDefaults.standard
+        d.set(n.seal.root.base64EncodedString(), forKey: "phoneKey"); d.set(n.dev, forKey: "phoneDevice"); d.set(n.name, forKey: "phoneName")
+        d.removeObject(forKey: "phonePairKey")
+        pairings += 1
+        guard !same else { return }
+        // Nothing meant for the last phone may reach this one.
+        commands = []; replies = [:]; sentReplies = [:]; lastCallAt = 0; synced = false
+        release([])
+        PeekCenter.shared.post(Peek(symbol: "iphone", tint: .white, title: "\(n.name) is connected to this Mac", subtitle: "Not yours? Phone tab, ⋯, Forget this phone.", tool: .phone,
+                                    duration: 6, lead: "Phone", short: "Connected", tag: "phone-paired"))
     }
 
     // MARK: Wire
 
     static let maxBody = 4_000_000
+    private static var macName: String { SCDynamicStoreCopyComputerName(nil, nil) as String? ?? "Mac" }
+    private static var clock: Double { (Date().timeIntervalSince1970 * 1000).rounded() }
+
+    struct Opened { var msg: [String: Any]; var id: String; var seal: PhoneSeal; var ms: Double }
+    enum Verdict { case fine(Opened), late(Opened), stranger }
+
+    /// Who sent this, and is it new? Also the front door for file transfers.
+    func open(_ body: Data) -> Verdict {
+        let now = Date()
+        var from: PhoneSeal?, msg: [String: Any]?, joining = false
+        if let s = seal, let m = s.open(body), m["dev"] as? String == owner { from = s; msg = m }
+        else if let n = newcomer, let m = n.seal.open(body), m["dev"] as? String == n.dev { from = n.seal; msg = m; joining = true }
+        else if let c = code, codeUntil > now, case let s = PhoneSeal(root: c), let m = s.open(body), m["kind"] as? String == "pair" { from = s; msg = m }
+        else if let k = oldKey, case let s = PhoneSeal(root: k), let m = s.open(body), m["kind"] as? String == "pair", owner == nil || m["dev"] as? String == owner { from = s; msg = m }
+        guard let from, let msg, let id = msg["n"] as? String, id.count >= 16, id.count <= 64, let ms = (msg["t"] as? NSNumber)?.doubleValue else { return .stranger }
+        let o = Opened(msg: msg, id: id, seal: from, ms: ms)
+        // Too old, from before we were launched (a recording?), or the phone's clock is off. It gets our time and tries again.
+        guard abs(ms / 1000 - now.timeIntervalSince1970) < 300, ms / 1000 > launched.timeIntervalSince1970 - 2 else { return .late(o) }
+        seen = seen.filter { now.timeIntervalSince($0.value) < 700 }
+        guard seen[id] == nil else { return .stranger }
+        seen[id] = now
+        if joining, let n = newcomer { welcome(n) }
+        return .fine(o)
+    }
 
     /// `reply(nil)` means "not our phone" (HTTP 403).
     func handle(_ body: Data, reply: @escaping (Data?) -> Void) {
-        guard let box = try? AES.GCM.SealedBox(combined: body),
-              let plain = try? AES.GCM.open(box, using: SymmetricKey(data: keyData)),
-              let msg = (try? JSONSerialization.jsonObject(with: plain)) as? [String: Any],
-              let id = msg["n"] as? String, id.count >= 16,
-              let ms = (msg["t"] as? NSNumber)?.doubleValue else { return reply(nil) }
-        let now = Date()
-        seen = seen.filter { now.timeIntervalSince($0.value) < 700 }
-        guard abs(ms / 1000 - now.timeIntervalSince1970) < 300, seen[id] == nil else { return reply(nil) }
-        seen[id] = now
-        // One phone at a time. The code can be scanned again (new phone, reinstall): the latest one wins.
-        if let dev = msg["dev"] as? String {
-            let fresh = msg["fresh"] as? Bool ?? false
-            if fresh || owner == nil {
-                if owner != dev { owner = dev; UserDefaults.standard.set(dev, forKey: "phoneDevice") }
-                if fresh { pairings += 1 }
-            } else if dev != owner { return reply(nil) }
+        let o: Opened
+        switch open(body) {
+        case .stranger: return reply(nil)
+        case .late(let l): return reply(l.seal.seal(["n": l.id, "t": Self.clock, "late": true]))
+        case .fine(let f): o = f
         }
+        let msg = o.msg, id = o.id, ms = o.ms, now = Date()
+        if msg["kind"] as? String == "pair" { return reply(meet(msg, o.seal, id)) }
         acknowledge(msg["ack"] as? Int)
 
         let previousContact = lastContact
@@ -187,19 +240,20 @@ final class PhoneLink {
             let name = String((msg["device"] as? String ?? "Android phone").prefix(60))
             if name != deviceName { deviceName = name; UserDefaults.standard.set(name, forKey: "phoneName") }
             let known = Set(notes.map(\.id))
-            let list = (msg["notes"] as? [[String: Any]] ?? []).compactMap(parse).sorted { $0.time > $1.time }
+            let list = (msg["notes"] as? [[String: Any]] ?? []).prefix(100).compactMap(parse).sorted { $0.time > $1.time }
             withAnimation(.easeInOut(duration: 0.2)) { notes = list }
             if ms >= lastCallAt { apply(call: msg["call"] as? [String: Any]) }      // else a newer event already told us
             synced = true
             let caps = msg["caps"] as? [String: Bool] ?? [:]
             canText = caps["sms"] ?? false; canSearch = caps["contacts"] ?? false
+            askedIcons = []             // an answer may have got lost
             askForIcons(list.map(\.pkg))
             PhoneDrop.shared.resend()
             // Anything that arrived while the phone couldn't reach us still deserves its alert.
             if let last = previousContact {
                 for n in list.filter({ !known.contains($0.id) && $0.time > last && now.timeIntervalSince($0.time) < 600 }).prefix(3).reversed() { announce(n) }
             }
-            reply(seal(id, [["c": "off", "pkgs": rules.filter { $0.value == .off }.map(\.key)], settings]))
+            reply(answer(id, [["c": "off", "pkgs": rules.filter { $0.value == .off }.map(\.key)], settings]))
         case "poll":
             release([])
             let work = DispatchWorkItem { [weak self] in self?.release([]) }
@@ -208,28 +262,26 @@ final class PhoneLink {
             flush()
             if parked != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 25, execute: work) }
         case "event":
-            for e in msg["events"] as? [[String: Any]] ?? [] {
-                if e["e"] as? String == "call" { lastCallAt = ms }
+            for e in (msg["events"] as? [[String: Any]] ?? []).prefix(200) {
+                if e["e"] as? String == "call" { if ms < lastCallAt { continue }; lastCallAt = ms }
                 apply(event: e)
             }
-            reply(seal(id, []))
+            reply(answer(id, []))
         default:
-            reply(seal(id, []))
+            reply(answer(id, []))
         }
     }
 
-    private func seal(_ id: String, _ cmds: [[String: Any]]) -> Data? {
-        // Echoing the request id proves this answer is fresh, not a recording.
-        let o: [String: Any] = ["n": id, "mac": SCDynamicStoreCopyComputerName(nil, nil) as String? ?? "Mac", "cmds": cmds]
-        guard let d = try? JSONSerialization.data(withJSONObject: o) else { return nil }
-        return try? AES.GCM.seal(d, using: SymmetricKey(data: keyData)).combined
+    private func answer(_ id: String, _ cmds: [[String: Any]]) -> Data? {
+        // Echoing the request id proves this answer is fresh, not a recording. Our clock corrects the phone's.
+        seal?.seal(["n": id, "t": Self.clock, "mac": Self.macName, "cmds": cmds])
     }
 
     private func release(_ cmds: [[String: Any]]) {
         guard let p = parked else { return }
         parked = nil
         p.work.cancel()
-        p.reply(seal(p.id, cmds))
+        p.reply(answer(p.id, cmds))
     }
 
     /// Commands expire: nobody wants a call answered a minute after they clicked.
@@ -251,15 +303,16 @@ final class PhoneLink {
         // Parked before the Mac slept: that connection died long ago, even if writing to it seems to work.
         if let p = parked, now.timeIntervalSince(p.at) > 30 { p.work.cancel(); parked = nil }
         guard parked != nil, !commands.isEmpty else { return }
-        for i in commands.indices { commands[i].sent = true }
         release(commands.map(\.body))
     }
 
     /// The phone repeats the last command number it took with every message.
     private func acknowledge(_ ack: Int?) {
-        guard let ack else { return commands.removeAll { $0.sent } }       // a phone app from before 1.2
+        guard let ack, ack >= 0, ack < 1 << 53 else { return }
         nextQ = max(nextQ, ack + 1)                                        // our clock went back
         for c in commands where c.q <= ack { if let r = c.replyTo, replies[r] == .sending { replies[r] = .sent } }
+        // The phone says "fail" right away if at all, so older ones are done with.
+        if sentReplies.count > 50 { for q in sentReplies.keys.sorted().dropLast(50) { sentReplies[q] = nil } }
         commands.removeAll { $0.q <= ack }
     }
 
@@ -278,6 +331,7 @@ final class PhoneLink {
             if let c = self.call, c.state == .ringing, -c.since.timeIntervalSinceNow > 90 { self.setCall(nil) }     // no phone rings that long
             if quiet > 90 {                      // phone gone: a call we can't see the end of must not hang around
                 if self.call != nil { self.setCall(nil) }
+                guard self.commands.isEmpty else { return }          // someone is still waiting to hear "not sent"
                 t.invalidate(); self.watchdog = nil
             }
         }
@@ -287,16 +341,17 @@ final class PhoneLink {
 
     private func parse(_ o: [String: Any]) -> Note? {
         guard let key = o["key"] as? String, let pkg = o["pkg"] as? String, rules[pkg] != .off else { return nil }
-        let app = o["app"] as? String ?? pkg
-        if apps[pkg] != app { apps[pkg] = app; store(apps, "phoneApps"); settingsChanged() }
-        let actions = (o["actions"] as? [[String: Any]] ?? []).compactMap { a -> Note.Action? in
+        let app = String((o["app"] as? String ?? pkg).prefix(80))
+        if apps[pkg] != app, apps.count < 500 || apps[pkg] != nil { apps[pkg] = app; store(apps, "phoneApps"); settingsChanged() }
+        let actions = (o["actions"] as? [[String: Any]] ?? []).prefix(8).compactMap { a -> Note.Action? in
             guard let i = a["i"] as? Int, let t = a["title"] as? String else { return nil }
             return .init(index: i, title: t, isReply: a["reply"] as? Bool ?? false)
         }
-        let title = (o["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = String((o["title"] as? String ?? "").prefix(300)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let time = min(Self.clock, max(0, (o["time"] as? NSNumber)?.doubleValue ?? 0))
         return Note(id: key, pkg: pkg, app: app, title: title.isEmpty ? app : title,
-                    text: (o["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                    time: Date(timeIntervalSince1970: ((o["time"] as? NSNumber)?.doubleValue ?? 0) / 1000),
+                    text: String((o["text"] as? String ?? "").prefix(3000)).trimmingCharacters(in: .whitespacesAndNewlines),
+                    time: Date(timeIntervalSince1970: time / 1000),
                     important: o["important"] as? Bool ?? false, actions: actions)
     }
 
@@ -320,10 +375,12 @@ final class PhoneLink {
         case "set":
             change(e)
         case "contacts":
-            contacts = (e["query"] as? String ?? "", (e["list"] as? [[String: Any]] ?? []).compactMap {
+            contacts = (e["query"] as? String ?? "", (e["list"] as? [[String: Any]] ?? []).prefix(20).compactMap {
                 guard let n = $0["number"] as? String, !n.isEmpty else { return nil }
                 return Contact(name: $0["name"] as? String ?? n, number: n, label: $0["label"] as? String ?? "")
             })
+        case "sms" where e["ask"] as? Bool == true:
+            confirm(e["id"] as? String ?? "")
         case "sms":
             texted(e["id"] as? String ?? "", e["ok"] as? Bool ?? false ? .sent : .failed(e["why"] as? String ?? "Your phone couldn't send it"))
         case "findmac":
@@ -465,11 +522,25 @@ final class PhoneLink {
     private func newText(to name: String) -> String {
         let id = UUID().uuidString
         texting = Outgoing(id: id, name: name, state: .sending)
-        // Never resend by ourselves: a text that did go out would arrive twice.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 40) { [weak self] in
-            if self?.texting?.id == id, self?.texting?.state == .sending { self?.texted(id, .failed("No answer from your phone. Check there before sending again.")) }
-        }
+        giveUp(on: id, .sending, after: 40)
         return id
+    }
+
+    /// Never resend by ourselves: a text that did go out would arrive twice.
+    private func giveUp(on id: String, _ state: Outgoing.State, after s: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + s) { [weak self] in
+            if self?.texting?.id == id, self?.texting?.state == state { self?.texted(id, .failed("No answer from your phone. Check there before sending again.")) }
+        }
+    }
+
+    /// Not a contact: the phone wants a tap first, so that nobody at this Mac can text banks in your name.
+    private func confirm(_ id: String) {
+        guard var t = texting, t.id == id, t.state == .sending else { return }
+        t.state = .confirm
+        texting = t
+        giveUp(on: id, .confirm, after: 160)
+        PeekCenter.shared.post(Peek(symbol: "hand.point.up.left.fill", tint: .orange, title: "Confirm the text on your phone", subtitle: "\(t.name) isn't in your contacts", tool: .phone, duration: 8, lead: "Text",
+                                    short: "Confirm on phone", tag: "phone-sms"))
     }
 
     private func texted(_ id: String, _ s: Outgoing.State) {
@@ -479,7 +550,7 @@ final class PhoneLink {
         if case .failed(let why) = s {
             PeekCenter.shared.post(Peek(symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Text to \(t.name) not sent", subtitle: why, tool: .phone, duration: 5, lead: "Text", short: "Not sent", tag: "phone-sms"))
         } else {
-            PeekCenter.shared.post(Peek(symbol: "checkmark", tint: .callGreen, title: "Text sent to \(t.name)", subtitle: nil, tool: .phone, duration: 2.5, lead: "Text", short: "Sent", tag: "phone-sms"))
+            PeekCenter.shared.post(Peek(symbol: "bubble.right.fill", tint: .accentColor, title: "Text sent to \(t.name)", subtitle: nil, tool: .phone, duration: 2.5, lead: "Text sent", short: Fmt.middle(t.name), tag: "phone-sms"))
         }
     }
     func clearText() { texting = nil }

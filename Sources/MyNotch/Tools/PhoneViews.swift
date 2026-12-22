@@ -130,19 +130,23 @@ struct PhoneView: View {
             Text(status).font(.system(size: 11)).foregroundStyle(Theme.secondary).lineLimit(1)
             Spacer()
             if page == .list {
-                IconButton(symbol: "square.and.pencil", size: 11, help: "New text message") { page = .write }
-                IconButton(symbol: link.ringingPhone ? "bell.slash.fill" : "bell.and.waves.left.and.right.fill", size: 11, active: link.ringingPhone,
-                           help: link.ringingPhone ? "Stop ringing" : "Ring my phone, even on silent") { link.toggleFinding() }
-                    .disabled(!link.connected && !link.ringingPhone)
+                PillButton(title: "Text", symbol: "square.and.pencil") { page = .write }.help("Write a text message. Your phone sends it.")
+                PillButton(title: link.ringingPhone ? "Stop" : "Find phone", symbol: link.ringingPhone ? "stop.fill" : "bell.fill", prominent: link.ringingPhone) { link.toggleFinding() }
+                    .disabled(!link.connected && !link.ringingPhone).help("Makes the phone ring out loud, even on silent, so you can find it")
                 Menu {
                     Button("Files…") { sendFiles() }
-                    Button("Copied text") { sendClipboard() }
-                } label: { Image(systemName: "arrow.up.forward.app.fill").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.secondary).frame(width: 26, height: 24).contentShape(Rectangle()) }
-                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Send to phone").accessibilityLabel("Send to phone")
+                    Button("What I copied") { sendClipboard() }
+                } label: {
+                    HStack(spacing: 5) { Image(systemName: "arrow.up").font(.system(size: 10, weight: .bold)); Text("Send").font(.system(size: 11, weight: .semibold)) }
+                        .padding(.horizontal, 10).padding(.vertical, 5).background(Capsule().fill(Color.white.opacity(0.09))).contentShape(Capsule())
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Send files or copied text to the phone").accessibilityLabel("Send to phone")
             }
-            if page == .list && !link.notes.isEmpty { PillButton(title: "Clear all") { link.dismissAll() }.help("Also clears them on the phone") }
-            PillButton(title: page == .list ? "Apps" : page == .write ? "Cancel" : "Done", symbol: page == .list ? "slider.horizontal.3" : nil) { page = page == .list ? .apps : .list }
+            if page == .list, !link.notes.isEmpty { PillButton(title: "Clear all") { link.dismissAll() }.help("Clears them on the phone too") }
+            if page != .list { PillButton(title: page == .write ? "Cancel" : "Done") { page = .list } }
             Menu {
+                Button("Choose which apps pop up…") { page = .apps }
+                Divider()
                 Toggle("Alert me in the notch", isOn: Binding(get: { link.alertsOn }, set: { link.alertsOn = $0 }))
                 Toggle("Show message text in alerts", isOn: Binding(get: { link.showText }, set: { link.showText = $0 }))
                 Menu("Pause alerts") {
@@ -260,8 +264,9 @@ private struct NoteRow: View {
         HStack(spacing: 0) {
             if canReply { IconButton(symbol: "arrowshape.turn.up.left.fill", size: 11, help: "Reply") { start() } }
             Menu {
-                ForEach(note.actions.filter { !$0.isReply }, id: \.index) { a in Button(a.title) { link.perform(a, on: note) } }
-                if note.actions.contains(where: { !$0.isReply }) { Divider() }
+                if note.actions.contains(where: { !$0.isReply }) {
+                    Section("\(note.app)'s own buttons") { ForEach(note.actions.filter { !$0.isReply }, id: \.index) { a in Button(a.title) { link.perform(a, on: note) } } }
+                }
                 rulePicker
             } label: { Image(systemName: "ellipsis").font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.secondary).frame(width: 26, height: 24).contentShape(Rectangle()) }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().accessibilityLabel("More")
@@ -270,8 +275,8 @@ private struct NoteRow: View {
     }
 
     private var rulePicker: some View {
-        Picker(note.app, selection: Binding(get: { link.rule(note.pkg) }, set: { link.setRule($0, for: note.pkg) })) {
-            ForEach(PhoneLink.Rule.allCases) { Text($0.title).tag($0) }
+        Picker("Which \(note.app) notifications pop up?", selection: Binding(get: { link.rule(note.pkg) }, set: { link.setRule($0, for: note.pkg) })) {
+            ForEach(PhoneLink.Rule.allCases) { Text($0.answer(note.app)).tag($0) }
         }
         .pickerStyle(.inline)
     }
@@ -311,7 +316,7 @@ private struct PhoneAppRules: View {
             EmptyState(symbol: "square.grid.2x2", title: "No apps yet", subtitle: "Each app appears here after its first notification.")
         } else {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Automatic alerts you for messages, missed calls and reminders, and just lists the rest.")
+                Text("Which notifications pop up in the notch? Important ones are messages, missed calls and reminders. The rest waits in the list. Blocked apps stay on the phone.")
                     .font(.system(size: 11)).foregroundStyle(Theme.secondary)
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible())], spacing: 4) {
@@ -323,7 +328,7 @@ private struct PhoneAppRules: View {
                                 Picker("", selection: Binding(get: { link.rule(pkg) }, set: { link.setRule($0, for: pkg) })) {
                                     ForEach(PhoneLink.Rule.allCases) { Text($0.title).tag($0) }
                                 }
-                                .labelsHidden().controlSize(.small).fixedSize().accessibilityLabel("\(name) notifications")
+                                .labelsHidden().controlSize(.small).fixedSize().accessibilityLabel("Which \(name) notifications pop up")
                             }
                             .frame(height: 28)
                         }
@@ -413,16 +418,17 @@ private struct TextComposer: View {
     }
 
     private var writer: some View {
-        let sending = link.texting?.state == .sending
+        let asked = link.texting?.state == .confirm, sending = asked || link.texting?.state == .sending
         return VStack(alignment: .leading, spacing: 8) {
             TextField("Message", text: $message, axis: .vertical).textFieldStyle(.plain).font(.system(size: 13)).lineLimit(3...5).focused($field, equals: .message)
                 .onSubmit(send)
                 .padding(12).background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.07)))
             HStack(spacing: 8) {
                 if case .failed(let why) = link.texting?.state { Text(why).font(.system(size: 11)).foregroundStyle(Color.callRed).lineLimit(2) }
+                else if asked { Text("Not one of your contacts, so your phone asks first. Tap Send there.").font(.system(size: 11)).foregroundStyle(Color.orange) }
                 else { Text("Sent from your phone's number, at your plan's rates.").font(.system(size: 11)).foregroundStyle(Theme.tertiary) }
                 Spacer()
-                PillButton(title: sending ? "Sending…" : "Send", prominent: true, action: send).disabled(sending || message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                PillButton(title: asked ? "Waiting…" : sending ? "Sending…" : "Send", prominent: true, action: send).disabled(sending || message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
     }
@@ -430,7 +436,7 @@ private struct TextComposer: View {
     private func choose(_ c: PhoneLink.Contact) { to = c; link.clearText(); DispatchQueue.main.async { field = .message } }
     private func send() {
         let t = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let c = to, !t.isEmpty, link.texting?.state != .sending else { return }
+        guard let c = to, !t.isEmpty, link.texting?.state != .sending, link.texting?.state != .confirm else { return }
         link.text(t, to: c)
     }
 }
@@ -452,9 +458,12 @@ private struct PhonePairing: View {
             .frame(width: 168, height: 168)
             VStack(alignment: .leading, spacing: 7) {
                 Text("Connect your phone").font(.system(size: 14, weight: .semibold))
-                Text("Scan once with its camera and tap Connect. That one code does everything.").font(.system(size: 12)).foregroundStyle(.white.opacity(0.9))
-                row("Android", "Calls, messages, files and text, both ways, in the MyNotch app.")
-                row("iPhone", "Files and text both ways, in the browser.")
+                Text("Scan with its camera and tap Connect. The code works once, then stops.").font(.system(size: 12)).foregroundStyle(.white.opacity(0.9))
+                row("Android", "Calls, messages, files and text in the MyNotch app. All of it encrypted.")
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    row("iPhone", drop.browser ? "Files and text in the browser, without encryption." : "Files and text in the browser. Off, because browsers can't encrypt it.")
+                    if !drop.browser { Button("Turn on") { drop.allowBrowser(true) }.buttonStyle(.plain).font(.system(size: 11.5, weight: .semibold)).fixedSize() }
+                }
                 if !drop.outbox.isEmpty {
                     HStack(spacing: 8) {
                         Text("\(drop.outbox.count) waiting for your phone").font(.system(size: 11, weight: .semibold))
@@ -469,11 +478,15 @@ private struct PhonePairing: View {
                 }
                 .padding(.top, 2)
             }
-            .frame(maxWidth: 400, alignment: .leading)
+            .frame(width: 400, alignment: .leading)        // fixed: squeezed, the text would wrap letter by letter and grow taller than the notch
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear { if !drop.running { drop.start() } }
+        .task {
+            if !drop.running { drop.start() }
+            while !Task.isCancelled { PhoneLink.shared.showCode(); try? await Task.sleep(for: .seconds(60)) }
+        }
+        .onChange(of: PhoneLink.shared.code) { _, c in if c == nil { PhoneLink.shared.showCode() } }       // used up: the next phone gets its own
     }
 
     private func row(_ who: String, _ what: String) -> some View {

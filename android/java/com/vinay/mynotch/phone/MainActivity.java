@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -27,6 +28,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import org.json.JSONObject;
 
 /** The app: Home, Files and Settings, with inner pages on top. */
 public final class MainActivity extends Activity {
@@ -56,7 +58,7 @@ public final class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle b) { super.onSaveInstanceState(b); b.putInt("tab", tab); b.putInt("files", files); }
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); setIntent(i); handle(i); }
     @Override public void onConfigurationChanged(Configuration c) { super.onConfigurationChanged(c); restyle(); }
-    @Override protected void onResume() { super.onResume(); front = true; if (page != null) page.shown(); checkCaps(); tick(); }
+    @Override protected void onResume() { super.onResume(); front = true; NoteService.revive(this); if (page != null) page.shown(); checkCaps(); tick(); }
     @Override protected void onPause() { front = false; main.removeCallbacksAndMessages(null); if (page != null) page.hidden(); super.onPause(); }
 
     @SuppressWarnings("deprecation")
@@ -199,11 +201,38 @@ public final class MainActivity extends Activity {
             d.setTitle("That code didn't work").setMessage("Open the Phone tab in MyNotch on your Mac and scan the code again.").setPositiveButton("OK", null).show();
             return;
         }
-        d.setTitle("Connect to your Mac?")
-                .setMessage("This phone's notifications and calls will show on the Mac whose code you just scanned, and files can go both ways. If you didn't scan a code, tap Cancel.")
+        String now = Pairing.prefs(this).getString("macName", "your Mac");
+        AlertDialog a = d.setTitle(paired ? "Switch to another code?" : "Connect to your Mac?")
+                .setMessage("Only if you just scanned this from your own Mac's screen. That Mac will see this phone's notifications and calls, and can send it files."
+                        + (paired ? "\n\nIt takes the place of " + now + "." : "") + "\n\nDidn't scan anything? Tap Cancel.")
                 .setNegativeButton("Cancel", null)
-                .setPositiveButton("Connect", (x, w) -> { p.save(this); Mac.forget(); Link.macName = ""; NoteService.resync(); stack.clear(); tab = 0; page = null; build(); })
-                .show();
+                .setPositiveButton("Connect", (x, w) -> connect(p))
+                .create();
+        if (Build.VERSION.SDK_INT >= 31) a.getWindow().setHideOverlayWindows(true);
+        a.show();
+        a.getButton(AlertDialog.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);        // nothing drawn on top may trick you into this
+    }
+
+    private void connect(Pairing p) {
+        Pairing was = Pairing.load(this);
+        if (was != null && !was.id.equals(p.id)) Prefs.set(this, "shots", false);       // that was meant for the other Mac
+        p.save(this);
+        Mac.forget();
+        Link.macName = "";
+        NoteService.settings();
+        stack.clear();
+        tab = 0;
+        page = null;
+        build();
+        Context app = getApplicationContext();
+        new Thread(() -> {
+            try { Link.exchange(app, new JSONObject().put("kind", "event"), 8000, null); }
+            catch (Wire.Rejected e) {
+                if (Pairing.load(app) != null && Pairing.load(app).agreed == null) { Pairing.forget(app); ClipActivity.say(app, "That code has expired. Scan the one on your Mac now."); }
+            }
+            catch (Exception e) { ClipActivity.say(app, "Can't reach your Mac yet. It has to be on this phone's hotspot or the same Wi-Fi."); }
+            NoteService.resync();
+        }).start();
     }
 
     void disconnect() { Pairing.forget(this); Mac.forget(); Link.macName = ""; NoteService.resync(); stack.clear(); tab = 0; page = null; build(); }

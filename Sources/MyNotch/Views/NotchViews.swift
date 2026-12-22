@@ -512,8 +512,9 @@ private struct TabButton: View {
             .zIndex(dragging ? 10 : 0)
             .onHover { inside in
                 hoverWork?.cancel()
+                hoverWork = nil          // the work holds this view, which holds the work: letting go frees both
                 guard inside, !Self.anyDragging, AppSettings.shared.hoverSwitchTabs, vm.currentTool != tool else { return }
-                let w = DispatchWorkItem { vm.select(tool) }
+                let w = DispatchWorkItem { vm.select(tool); hoverWork = nil }
                 hoverWork = w
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: w)
             }

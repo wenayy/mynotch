@@ -62,7 +62,7 @@ final class Permissions extends Page {
         }
         list.addView(ui.heading("Extras"));
         LinearLayout x = ui.group();
-        row(x, R.drawable.i_message, "Text messages", "Send texts you write on the Mac. Only sends, never reads.", Sms.allowed(app), () -> ask(app, "askedSms", Manifest.permission.SEND_SMS));
+        row(x, R.drawable.i_message, "Text messages", "Send texts you write on the Mac. Only sends, never reads. Numbers outside your contacts need a tap here.", Sms.allowed(app), () -> ask(app, "askedSms", Manifest.permission.SEND_SMS));
         row(x, R.drawable.i_search, "Contacts", "Find people by name when you text from the Mac.", Sms.contacts(app), () -> ask(app, "askedContacts", Manifest.permission.READ_CONTACTS));
         row(x, R.drawable.i_down, "Notify you", "Tells you when a file from your Mac has arrived.", told(app), () -> ask(app, "askedNotify", Manifest.permission.POST_NOTIFICATIONS));
         row(x, R.drawable.i_shot, "Photos", "Only for sending new screenshots by themselves. Choose \"Allow all\".", Shots.allowed(app), () -> askPhotos(app));

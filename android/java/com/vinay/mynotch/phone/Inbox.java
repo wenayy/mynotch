@@ -8,7 +8,6 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -18,12 +17,10 @@ import android.webkit.MimeTypeMap;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.util.HashSet;
-import java.util.Set;
+import java.security.GeneralSecurityException;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
@@ -35,7 +32,8 @@ final class Inbox {
     private final Context ctx;
     private final Consumer<JSONObject> out;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private final Set<String> known = new HashSet<>();      // the Mac asks again after a reconnect
+    private final Map<String, JSONObject> known = new HashMap<>();      // id → what we told the Mac; it asks again after a reconnect
+    private static final JSONObject BUSY = new JSONObject();
 
     Inbox(Context c, Consumer<JSONObject> out) { ctx = c; this.out = out; }
 
@@ -47,7 +45,10 @@ final class Inbox {
     }
 
     void fetch(String id, String name, long size) {
-        synchronized (known) { if (!known.add(id)) return; }
+        synchronized (known) {
+            JSONObject said = known.putIfAbsent(id, BUSY);
+            if (said != null) { if (said != BUSY) out.accept(said); return; }        // it never heard that we have it
+        }
         int dot = name.lastIndexOf('.');
         String type = dot < 0 ? null : MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substring(dot + 1).toLowerCase());
         Transfers.Item item = Transfers.add(ctx, new Transfers.Item(id, name, type == null ? "application/octet-stream" : type, false, size, System.currentTimeMillis()));
@@ -60,6 +61,7 @@ final class Inbox {
                 for (int attempt = 1; ; attempt++) {
                     try { save(id, name.replaceAll("[/\\\\:*?\"<>|\\x00-\\x1f]", "_"), size, item); break; }
                     catch (Final e) { throw e; }
+                    catch (Wire.Rejected e) { throw new Final("Your Mac doesn't know this phone. Scan its code again."); }
                     catch (IOException e) {
                         if (attempt == 4) throw e;
                         Thread.sleep(2000L * attempt);
@@ -70,9 +72,11 @@ final class Inbox {
             catch (Exception e) { problem = "The connection kept dropping"; }
             finally { lock.release(); }
             Transfers.set(ctx, item, problem == null ? Transfers.DONE : Transfers.FAILED, problem);
-            if (problem != null) synchronized (known) { known.remove(id); }      // sending it again may work
-            try { out.accept(new JSONObject().put("e", "got").put("id", id).put("ok", problem == null).put("why", problem)); }
-            catch (JSONException ignored) { }
+            try {
+                JSONObject said = new JSONObject().put("e", "got").put("id", id).put("ok", problem == null).put("why", problem);
+                synchronized (known) { if (problem == null) known.put(id, said); else known.remove(id); }      // sending it again may work
+                out.accept(said);
+            } catch (JSONException ignored) { }
         });
     }
 
@@ -81,21 +85,14 @@ final class Inbox {
 
     private void save(String id, String name, long size, Transfers.Item item) throws IOException {
         if (Environment.getDataDirectory().getUsableSpace() < size + 200_000_000L) throw new Final("Your phone is almost full");
-        Pairing pair = Pairing.load(ctx);
-        SharedPreferences s = Pairing.prefs(ctx);
-        if (pair == null) throw new Final("Not paired");
+        if (Pairing.load(ctx) == null) throw new Final("Not paired");
         String mime = item.mime;
-        HttpURLConnection c = (HttpURLConnection) new URL("http://" + s.getString("ip", "") + ":" + s.getInt("port", 51515) + "/d/" + pair.token + "/get/" + id).openConnection();
-        c.setConnectTimeout(5000);
-        c.setReadTimeout(30000);
         ContentResolver r = ctx.getContentResolver();
         Uri saved = null;
         File plain = null;
         boolean ok = false;
-        try {
-            if (c.getResponseCode() == 404) throw new Final("That file is no longer on your Mac");
-            if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode());
-            long expected = c.getContentLengthLong();
+        try (Pipe p = Pipe.ask(ctx, new JSONObject().put("op", "get").put("id", id), 30_000)) {
+            if (!p.head.optBoolean("ok")) throw new Final("That file is no longer on your Mac");
             OutputStream to;
             if (Build.VERSION.SDK_INT >= 29) {
                 ContentValues v = new ContentValues();
@@ -110,22 +107,17 @@ final class Inbox {
                 plain = new File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), name);
                 to = new FileOutputStream(plain);
             }
-            long got = 0;
             item.done = 0;
-            if (expected > 0) item.size = expected;
-            try (InputStream in = c.getInputStream(); OutputStream o = to) {
-                byte[] buf = new byte[256 * 1024];
-                for (int n; (n = in.read(buf)) > 0; got += n) { o.write(buf, 0, n); item.done = got + n; }
-            }
-            if (expected >= 0 && got != expected) throw new IOException("cut short");
+            item.size = p.size();
+            try (OutputStream o = to) { p.each(d -> { o.write(d); item.done += d.length; }); }
             if (saved != null) {
                 ContentValues v = new ContentValues();
                 v.put(MediaStore.Downloads.IS_PENDING, 0);
                 r.update(saved, v, null, null);
             }
             ok = true;
-        } finally {
-            c.disconnect();
+        } catch (GeneralSecurityException | JSONException e) { throw new IOException(e); }
+        finally {
             if (!ok && saved != null) r.delete(saved, null, null);
             if (!ok && plain != null) plain.delete();
         }

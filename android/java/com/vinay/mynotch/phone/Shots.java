@@ -37,6 +37,9 @@ final class Shots extends ContentObserver {
         ctx.getContentResolver().registerContentObserver(IMAGES, true, this);
     }
 
+    /** The Mac is back: send what was taken meanwhile. */
+    void catchUp() { if (watching) onChange(false); }
+
     void stop() { if (watching) ctx.getContentResolver().unregisterContentObserver(this); watching = false; main.removeCallbacks(look); }
 
     @Override public void onChange(boolean self) { main.removeCallbacks(look); main.postDelayed(look, 700); }      // several changes per picture
@@ -52,9 +55,10 @@ final class Shots extends ContentObserver {
         try (Cursor q = ctx.getContentResolver().query(IMAGES, new String[]{MediaStore.Images.Media._ID},
                 MediaStore.Images.Media._ID + " > ? AND " + MediaStore.Images.Media.RELATIVE_PATH + " LIKE '%Screenshots%'", new String[]{String.valueOf(last)}, MediaStore.Images.Media._ID)) {
             while (q != null && q.moveToNext()) {
+                if (Link.status != Link.Status.CONNECTED) return;        // catchUp() sends it once the Mac is back
                 last = Math.max(last, q.getLong(0));
                 Uri u = ContentUris.withAppendedId(IMAGES, q.getLong(0));
-                if (Link.status == Link.Status.CONNECTED) Sender.file(ctx, Sender.enqueue(ctx, u), u);
+                Sender.file(ctx, Sender.enqueue(ctx, u), u);
             }
         } catch (RuntimeException ignored) { }
     }

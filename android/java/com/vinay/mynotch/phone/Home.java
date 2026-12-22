@@ -162,7 +162,7 @@ final class Home extends Page {
     static void say(android.content.Context c, MiniNotch m) {
         boolean on = Link.status == Link.Status.CONNECTED;
         String name = Link.macName.isEmpty() ? Pairing.prefs(c).getString("macName", "Your Mac") : Link.macName;
-        String line = on ? "Connected" : Link.status == Link.Status.REJECTED ? "Scan the code on your Mac again" : !Permissions.notes(c) ? "Allow notifications to connect" : "Looking for it on this phone's hotspot or Wi-Fi";
+        String line = on ? "Connected" : Link.status == Link.Status.REJECTED ? "Your Mac doesn't know this phone. Scan its code again" : !Permissions.notes(c) ? "Allow notifications to connect" : NoteService.live == null ? "Android is restarting the link" : "Looking for it on this phone's hotspot or Wi-Fi";
         JSONObject call = NoteService.call();
         Transfers.Item t = Transfers.current(c);
         long pause = Mac.pausedUntil(c);

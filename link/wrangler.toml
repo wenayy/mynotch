@@ -6,6 +6,12 @@ compatibility_date = "2026-12-01"
 binding = "LINKS"
 id = "df39f9b04e484bd59222ba8e91138c3b"
 
+# A Mac reports its address when it changes and every now and then. Nobody needs more than this.
+[[ratelimits]]
+name = "SETS"
+namespace_id = "1001"
+simple = { limit = 30, period = 60 }
+
 [assets]
 directory = "./public"
 

@@ -16,8 +16,8 @@ import org.json.JSONObject;
 /** What each app may do in the notch. */
 final class Apps extends Page {
     private static final String[] RULES = {"auto", "alert", "quiet", "off"};
-    private static final String[] NAMES = {"Automatic", "Always alert", "List only", "Never send"};
-    private static final String[] LONG = {"Automatic\nAlerts for messages, missed calls and reminders", "Always alert\nEvery notification pops up in the notch", "List only\nWaits quietly in the Phone tab", "Never send\nNothing from this app leaves the phone"};
+    private static final String[] NAMES = {"Important ones", "All of them", "None, just list", "Blocked"};
+    private static final String[] LONG = {"Important ones\nMessages, missed calls and reminders pop up on the Mac", "All of them\nEverything from this app pops up", "None, just list\nNothing pops up, but it's in the Mac's Phone tab", "Blocked\nNothing from this app leaves the phone"};
     private final LinearLayout list = ui.group();
     private final EditText find;
     private int drawn = -1;

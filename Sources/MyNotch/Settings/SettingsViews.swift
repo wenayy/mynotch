@@ -239,11 +239,18 @@ struct PhoneSettings: View {
                 Toggle("Alert me in the notch", isOn: $link.alertsOn)
                 Toggle("Show message text in alerts", isOn: $link.showText)
                 Toggle("Tell me when the phone's battery is low or full", isOn: $s.phoneBattery)
-                Text("Choose what each app may do in the notch: Phone tab, Apps.").font(.caption).foregroundStyle(.secondary)
+                Text("To choose which apps pop up: Phone tab, ⋯, Choose which apps pop up.").font(.caption).foregroundStyle(.secondary)
             }
             Section("Clipboard") {
                 Toggle("Copy on this Mac, paste on the phone", isOn: $s.phoneAutoClip)
                 Text("Every text you copy also goes to the phone's clipboard. Passwords from password managers are skipped.").font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Security") {
+                Toggle("Page for phones without the app", isOn: Binding(get: { PhoneDrop.shared.browser }, set: { PhoneDrop.shared.allowBrowser($0) }))
+                Text("Files and text in the browser, for iPhones. A browser can't encrypt this, so anyone who knows the Wi-Fi password could read what goes through. Turning it off makes every saved page useless.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Text("The Android app doesn't need it: calls, notifications, texts and files are all encrypted with a key only your phone and this Mac have.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .onChange(of: s.callTone) { _, _ in if ringer.previewing { ringer.preview() } }

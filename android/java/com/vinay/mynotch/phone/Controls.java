@@ -46,7 +46,7 @@ final class Controls extends Page {
         LinearLayout notes = mac();
         macSwitch(notes, R.drawable.i_message, "Alert me", null, "alerts", true);
         macSwitch(notes, R.drawable.i_text, "Show what they say", "Off shows only the name and the app.", "text", true);
-        link(notes, R.drawable.i_apps, "Apps", () -> { int n = Mac.map(app, "rules").length(); return n == 0 ? "All automatic" : n + " changed"; }, () -> app.push(new Apps(app)));
+        link(notes, R.drawable.i_apps, "Apps", () -> { int n = Mac.map(app, "rules").length(); return n == 0 ? "Important ones pop up" : n + " changed"; }, () -> app.push(new Apps(app)));
         link(notes, R.drawable.i_pause, "Pause alerts", () -> { long t = Mac.pausedUntil(app); return t == 0 ? "Off" : "Until " + android.text.format.DateFormat.getTimeFormat(app).format(t); }, this::askPause);
 
         body.addView(ui.heading("Automatic"));
@@ -66,6 +66,14 @@ final class Controls extends Page {
             if (on && !Permissions.told(app)) Permissions.ask(app, "askedNotify", android.Manifest.permission.POST_NOTIFICATIONS);
         });
 
+        body.addView(ui.heading("Privacy"));
+        LinearLayout safe = ui.group();
+        body.addView(safe, new LinearLayout.LayoutParams(-1, -2));
+        toggle(safe, R.drawable.i_lock, "Hide codes and OTPs", "Login and bank codes never leave this phone. The Mac only sees that one came.", () -> Prefs.on(app, "hideCodes", true), on -> {
+            Prefs.set(app, "hideCodes", on);
+            NoteService.resync();
+        });
+
         body.addView(ui.heading("Look"));
         LinearLayout look = ui.group();
         look.addView(themes());
@@ -78,7 +86,7 @@ final class Controls extends Page {
         if (Build.VERSION.SDK_INT >= 33) link(self, R.drawable.i_paste, "Quick Settings button", () -> "Add", () -> app.getSystemService(StatusBarManager.class).requestAddTileService(
                 new ComponentName(app, ClipTile.class), "Paste to Mac", Icon.createWithResource(app, R.drawable.i_paste), app.getMainExecutor(), r -> { if (r == 1) ClipActivity.say(app, "It's already there."); }));
         link(self, R.drawable.i_unlink, "Disconnect this Mac", () -> "", () -> new AlertDialog.Builder(app, app.dialog())
-                .setTitle("Disconnect this Mac?").setMessage("Calls, messages and files stop going there. Scan the code on the Mac to connect again.")
+                .setTitle("Disconnect this Mac?").setMessage("Calls, messages and files stop going there. To connect again, scan a new code on the Mac.")
                 .setNegativeButton("Cancel", null).setPositiveButton("Disconnect", (d, w) -> app.disconnect()).show());
         body.addView(self, new LinearLayout.LayoutParams(-1, -2));
 

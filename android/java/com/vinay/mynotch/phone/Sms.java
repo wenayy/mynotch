@@ -2,6 +2,9 @@ package com.vinay.mynotch.phone;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -13,11 +16,13 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.ContactsContract;
 import android.provider.ContactsContract.CommonDataKinds.Phone;
 import android.telephony.PhoneNumberUtils;
 import android.telephony.SmsManager;
 import android.telephony.SubscriptionManager;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -37,13 +42,75 @@ final class Sms {
     static boolean allowed(Context c) { return c.checkSelfPermission(Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED; }
     static boolean contacts(Context c) { return c.checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED; }
 
+    /**
+     * Texts can do more than chat: banks and UPI apps take one from your SIM as proof that it's you. So the Mac
+     * alone can only text people you know. Anyone else needs a tap on the phone, and service numbers never work.
+     */
     static void send(Context c, String id, String to, String text, Consumer<JSONObject> out) {
         worker.execute(() -> {
             String problem;
-            try { problem = start(c, id, to, text, out); }
+            try { problem = refuse(c, to); if (problem == null) { if (known(c, to)) problem = start(c, id, to, text, out); else problem = ask(c, id, to, text, out); } }
             catch (RuntimeException e) { problem = "Your phone couldn't send it"; }
             if (problem != null) report(out, id, problem);
         });
+    }
+
+    private static final ArrayDeque<Long> recent = new ArrayDeque<>();       // on the worker only
+
+    private static String refuse(Context c, String to) {
+        if (!allowed(c)) return "Allow text messages in MyNotch on your phone";
+        String n = PhoneNumberUtils.stripSeparators(to);
+        if (!PhoneNumberUtils.isGlobalPhoneNumber(n)) return "That isn't a phone number";
+        if (PhoneNumberUtils.isEmergencyNumber(n)) return "MyNotch doesn't text emergency numbers";
+        if (n.replaceAll("\\D", "").length() < 7) return "MyNotch doesn't text service numbers";
+        long now = SystemClock.elapsedRealtime();
+        while (!recent.isEmpty() && now - recent.peek() > 60_000) recent.poll();
+        if (recent.size() >= 5) return "Five texts a minute at most";
+        recent.add(now);
+        return null;
+    }
+
+    private static boolean known(Context c, String to) {
+        if (!contacts(c)) return false;
+        try (Cursor q = c.getContentResolver().query(Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(to)), new String[]{ContactsContract.PhoneLookup._ID}, null, null, null)) {
+            return q != null && q.moveToFirst();
+        }
+    }
+
+    /** "Send this text?" on the phone. Nothing goes out without that tap. */
+    private static String ask(Context c, String id, String to, String text, Consumer<JSONObject> out) {
+        NotificationManager nm = c.getSystemService(NotificationManager.class);
+        if (!nm.areNotificationsEnabled()) return "Not one of your contacts. Allow MyNotch to notify you, so you can confirm it on the phone";
+        nm.createNotificationChannel(new NotificationChannel("confirm", "Confirm texts from your Mac", NotificationManager.IMPORTANCE_HIGH));
+        String action = "com.vinay.mynotch.phone.ASK." + id;
+        Handler main = new Handler(Looper.getMainLooper());
+        boolean[] done = {false};
+        BroadcastReceiver r = new BroadcastReceiver() {
+            @Override public void onReceive(Context x, Intent i) {
+                if (done[0]) return;
+                done[0] = true;
+                c.unregisterReceiver(this);
+                main.removeCallbacksAndMessages(null);
+                nm.cancel(id, 3);
+                if (i == null || !i.getBooleanExtra("yes", false)) { report(out, id, i == null ? "You didn't confirm it on your phone" : "You stopped it on your phone"); return; }
+                worker.execute(() -> {
+                    String problem;
+                    try { problem = start(c, id, to, text, out); } catch (RuntimeException e) { problem = "Your phone couldn't send it"; }
+                    if (problem != null) report(out, id, problem);
+                });
+            }
+        };
+        if (Build.VERSION.SDK_INT >= 33) c.registerReceiver(r, new IntentFilter(action), null, main, Context.RECEIVER_NOT_EXPORTED); else c.registerReceiver(r, new IntentFilter(action), null, main);
+        main.postDelayed(() -> r.onReceive(c, null), 120_000);
+        PendingIntent yes = PendingIntent.getBroadcast(c, 1, new Intent(action).setPackage(c.getPackageName()).putExtra("yes", true), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT);
+        PendingIntent no = PendingIntent.getBroadcast(c, 2, new Intent(action).setPackage(c.getPackageName()), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT);
+        Notification.Action.Builder send = new Notification.Action.Builder(null, "Send", yes);
+        if (Build.VERSION.SDK_INT >= 31) send.setAuthenticationRequired(true);
+        nm.notify(id, 3, new Notification.Builder(c, "confirm").setSmallIcon(R.drawable.i_message).setContentTitle("Text " + to + " from your Mac?").setContentText(text)
+                .setStyle(new Notification.BigTextStyle().bigText(text + "\n\nNot one of your contacts. If you didn't write this, don't send it.")).setDeleteIntent(no)
+                .addAction(new Notification.Action.Builder(null, "Don't send", no).build()).addAction(send.build()).build());
+        try { out.accept(new JSONObject().put("e", "sms").put("id", id).put("ask", true)); } catch (JSONException ignored) { }
+        return null;
     }
 
     /** After declining a call: works out who that was, then texts them. */
@@ -51,7 +118,11 @@ final class Sms {
         worker.execute(() -> {
             String to = null;
             try { to = number(c, person, name); } catch (RuntimeException ignored) { }
-            if (to == null) report(out, id, "Couldn't find " + (name.isEmpty() ? "the caller" : name) + "'s number"); else send(c, id, to, text, out);
+            if (to == null) { report(out, id, "Couldn't find " + (name.isEmpty() ? "the caller" : name) + "'s number"); return; }
+            // They just called, so no need to ask.
+            String problem;
+            try { problem = refuse(c, to); if (problem == null) problem = start(c, id, to, text, out); } catch (RuntimeException e) { problem = "Your phone couldn't send it"; }
+            if (problem != null) report(out, id, problem);
         });
     }
 
@@ -61,9 +132,6 @@ final class Sms {
 
     /** Null once it's on its way; the radio's answer follows. */
     private static String start(Context c, String id, String to, String text, Consumer<JSONObject> out) {
-        if (!allowed(c)) return "Allow text messages in MyNotch on your phone";
-        if (!PhoneNumberUtils.isGlobalPhoneNumber(PhoneNumberUtils.stripSeparators(to))) return "That isn't a phone number";
-        if (PhoneNumberUtils.isEmergencyNumber(to)) return "MyNotch doesn't text emergency numbers";
         int sub = SubscriptionManager.getDefaultSmsSubscriptionId();
         if (sub < 0) sub = SubscriptionManager.getDefaultSubscriptionId();          // two SIMs set to "ask every time"
         if (sub < 0) return "No SIM card is ready";

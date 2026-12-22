@@ -208,28 +208,63 @@ struct EmptyState: View {
     }
 }
 
-/// Little animated equalizer used for "playing" states.
-/// Uses render-server driven repeatForever animations (no per-frame body updates).
+/// Little animated equalizer used for "playing" states. It can run for hours, so it's drawn with Core
+/// Animation: the window server moves the bars and this app sleeps. In SwiftUI it cost 6–10 % CPU.
 struct AudioBars: View {
     var color: Color
     var playing: Bool
     var bars = 4
-    @State private var up = false
-    private let durations: [Double] = [0.42, 0.31, 0.53, 0.37, 0.47, 0.29]
-    private let highs: [CGFloat] = [1.0, 0.7, 0.9, 0.6, 0.85, 0.75]
 
     var body: some View {
-        HStack(alignment: .center, spacing: 2) {
-            ForEach(0..<bars, id: \.self) { i in
-                Capsule().fill(color)
-                    .frame(width: 2.6, height: playing ? (up ? 14 * highs[i % highs.count] : 4) : 3.5)
-                    .animation(playing ? .easeInOut(duration: durations[i % durations.count]).repeatForever(autoreverses: true)
-                               : .easeOut(duration: 0.2), value: up)
+        Bars(color: NSColor(color), playing: playing, bars: bars).frame(width: CGFloat(bars) * 4.6 - 2, height: 14).accessibilityHidden(true)
+    }
+
+    private struct Bars: NSViewRepresentable {
+        var color: NSColor, playing: Bool, bars: Int
+        func makeNSView(context: Context) -> BarView { BarView(count: bars) }
+        func updateNSView(_ v: BarView, context: Context) { v.show(color, playing) }
+    }
+
+    private final class BarView: NSView {
+        private static let durations = [0.42, 0.31, 0.53, 0.37, 0.47, 0.29]
+        private static let highs: [CGFloat] = [1.0, 0.7, 0.9, 0.6, 0.85, 0.75]
+        private var playing = false
+
+        init(count: Int) {
+            super.init(frame: .zero)
+            wantsLayer = true
+            for i in 0..<count {
+                let l = CALayer()
+                l.frame = CGRect(x: CGFloat(i) * 4.6, y: 5.25, width: 2.6, height: 3.5)
+                l.cornerRadius = 1.3
+                layer?.addSublayer(l)
             }
         }
-        .frame(height: 14)
-        .onAppear { up = playing }
-        .onChange(of: playing) { _, v in up = v }
+        required init?(coder: NSCoder) { nil }
+
+        func show(_ c: NSColor, _ on: Bool) {
+            layer?.sublayers?.forEach { $0.backgroundColor = c.cgColor }
+            guard on != playing else { return }
+            playing = on
+            move()
+        }
+        /// Core Animation drops animations when a view leaves its window.
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); if window != nil { move() } }
+
+        private func move() {
+            for (i, l) in (layer?.sublayers ?? []).enumerated() {
+                l.removeAllAnimations()
+                guard playing else { continue }
+                let a = CABasicAnimation(keyPath: "bounds.size.height")
+                a.fromValue = 4
+                a.toValue = 14 * Self.highs[i % Self.highs.count]
+                a.duration = Self.durations[i % Self.durations.count]
+                a.autoreverses = true
+                a.repeatCount = .infinity
+                a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                l.add(a, forKey: "play")
+            }
+        }
     }
 }
 

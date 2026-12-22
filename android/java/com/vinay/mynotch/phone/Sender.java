@@ -2,7 +2,6 @@ package com.vinay.mynotch.phone;
 
 import android.content.ContentResolver;
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.net.Uri;
@@ -13,6 +12,7 @@ import android.os.SystemClock;
 import android.provider.OpenableColumns;
 import android.webkit.MimeTypeMap;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
@@ -24,11 +24,12 @@ import java.net.ConnectException;
 import java.net.HttpURLConnection;
 import java.net.NoRouteToHostException;
 import java.net.SocketTimeoutException;
-import java.net.URL;
-import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 /** Phone → Mac: files to its Shelf, text to its clipboard. One file at a time, whichever screen asked. */
 final class Sender {
@@ -87,10 +88,11 @@ final class Sender {
 
     static String explain(Exception e) {
         if (e instanceof Problem) return e.getMessage();
+        if (e instanceof Wire.Rejected) return "Your Mac doesn't know this phone. Scan its code again.";
+        if (e instanceof FileNotFoundException || e instanceof SecurityException) return "This phone wouldn't open the file. Share it again.";
         if (stalled) return "Your Mac stopped responding. Check that it's awake, then send it again.";
         if (e instanceof ConnectException || e instanceof SocketTimeoutException || e instanceof NoRouteToHostException)
             return "Can't reach your Mac. Check that it's awake and on this phone's hotspot or the same Wi-Fi.";
-        if (e instanceof FileNotFoundException || e instanceof SecurityException) return "This phone wouldn't open the file. Share it again.";
         return "The connection dropped. Send it again.";
     }
 
@@ -103,15 +105,14 @@ final class Sender {
         long size = -1;
         try (AssetFileDescriptor f = r.openAssetFileDescriptor(u, "r")) { if (f != null) size = f.getLength(); }
         if (size == 0) throw new Problem("This file is empty.");
-        String path = "file?name=" + URLEncoder.encode(t.name, "UTF-8");
-        if (size > 0) { t.size = size; retry(c, t, path, () -> r.openInputStream(u), size); return; }
+        if (size > 0) { t.size = size; retry(c, t, () -> r.openInputStream(u), size); return; }
         // Size unknown (some cloud files): the Mac needs it up front, so spool to disk first.
         File tmp = File.createTempFile("share", null, c.getCacheDir());
         try {
-            try (InputStream in = r.openInputStream(u); OutputStream o = new FileOutputStream(tmp)) { copy(in, o, null); }
+            try (InputStream in = r.openInputStream(u)) { spool(in, tmp); }
             if (tmp.length() == 0) throw new Problem("This file is empty.");
             t.size = tmp.length();
-            retry(c, t, path, () -> new FileInputStream(tmp), tmp.length());
+            retry(c, t, () -> new FileInputStream(tmp), tmp.length());
         } finally { tmp.delete(); }
     }
 
@@ -119,14 +120,13 @@ final class Sender {
         byte[] d = s.getBytes(StandardCharsets.UTF_8);
         if (s.trim().isEmpty()) throw new Problem("There's no text to send.");
         if (d.length > 1_000_000) throw new Problem("That text is too long. 1 MB at most.");
-        retry(c, null, "text", () -> new ByteArrayInputStream(d), d.length);
+        retry(c, null, () -> new ByteArrayInputStream(d), d.length);
     }
 
-    private static void retry(Context c, Transfers.Item t, String path, Source src, long size) throws IOException {
+    private static void retry(Context c, Transfers.Item t, Source src, long size) throws IOException {
         if (size > MAX) throw new Problem("Files can be 2 GB at most.");
-        if (Pairing.prefs(c).getString("ip", null) == null) Link.lookUp(c);
         for (int n = 1; ; n++) {
-            try { attempt(c, t, path, src, size); return; }
+            try { attempt(c, t, src, size); return; }
             catch (Problem e) { throw e; }
             catch (IOException e) {
                 if (stalled || n == 3 || (t != null && t.cancelled) || e instanceof FileNotFoundException) throw e;
@@ -138,42 +138,28 @@ final class Sender {
         }
     }
 
-    static HttpURLConnection open(Context c, String path) throws IOException {
-        Pairing pair = Pairing.load(c);
-        SharedPreferences s = Pairing.prefs(c);
-        String ip = s.getString("ip", null);
-        if (pair == null) throw new Problem("Connect this phone to your Mac first.");
-        if (ip == null) throw new ConnectException();
-        HttpURLConnection h = (HttpURLConnection) new URL("http://" + ip + ":" + s.getInt("port", 51515) + "/d/" + pair.token + "/" + path).openConnection();
-        h.setConnectTimeout(5000);
-        h.setReadTimeout(60_000);
-        h.setUseCaches(false);
-        return h;
-    }
-
-    private static void attempt(Context ctx, Transfers.Item t, String path, Source src, long size) throws IOException {
-        HttpURLConnection c = open(ctx, path);
-        current = c;
+    private static void attempt(Context ctx, Transfers.Item t, Source src, long size) throws IOException {
+        if (Pairing.load(ctx) == null) throw new Problem("Connect this phone to your Mac first.");
         stalled = false;
         movedAt = SystemClock.elapsedRealtime();
-        Runnable watch = watch(c);
+        HttpURLConnection c = null;
+        Runnable watch = null;
         try {
-            c.setRequestMethod("POST");
-            c.setDoOutput(true);
-            c.setFixedLengthStreamingMode(size);
-            try (InputStream in = src.open(); OutputStream o = c.getOutputStream()) { copy(in, o, t); }
-            catch (IOException e) {
-                // The Mac hangs up early when it refuses a file; its reason may still be readable.
-                int code = -1;
-                if (!stalled && (t == null || !t.cancelled)) try { code = c.getResponseCode(); } catch (IOException ignored) { }
-                if (code == 507) throw new Problem("Your Mac's disk is full.");
-                throw e;
+            // Asked first: a "no" halfway through an upload tends to get lost.
+            try (Pipe p = Pipe.ask(ctx, new JSONObject().put("op", "may").put("for", size), 10_000)) {
+                if (!p.head.optBoolean("ok")) throw new Problem("Your Mac's disk is full.");
             }
-            int code = c.getResponseCode();
-            if (code == 404) throw new Problem("Your Mac forgot this phone. Scan its code again.");
-            if (code == 507) throw new Problem("Your Mac's disk is full.");
-            if (code != 200) throw new Problem("Your Mac refused it (" + code + ").");
-        } finally { main.removeCallbacks(watch); current = null; c.disconnect(); }
+            JSONObject head = new JSONObject().put("op", t == null ? "text" : "file");
+            if (t != null) head.put("name", t.name);
+            try (Pipe p = new Pipe(ctx, head, size, 60_000); InputStream in = src.open()) {
+                current = c = p.t.c;
+                watch = watch(c);
+                p.t.begin();
+                copy(in, p.t, t, size);
+                if (!p.answer().optBoolean("ok")) throw new IOException("refused");
+            }
+        } catch (GeneralSecurityException | JSONException e) { throw new IOException(e); }
+        finally { if (watch != null) main.removeCallbacks(watch); current = null; }
     }
 
     /** Android never times out a stuck upload by itself, for instance when the Mac's lid closes halfway. */
@@ -189,35 +175,44 @@ final class Sender {
         return w;
     }
 
-    private static void copy(InputStream in, OutputStream o, Transfers.Item t) throws IOException {
+    private static void copy(InputStream in, Wire.Transfer to, Transfers.Item t, long size) throws IOException, GeneralSecurityException {
         if (in == null) throw new FileNotFoundException();
-        byte[] buf = new byte[256 * 1024];
-        long sent = 0;
-        for (int n; (n = in.read(buf)) > 0; ) {
+        byte[] buf = new byte[Wire.PIECE];
+        for (long left = size; left > 0; ) {
+            int n = 0, want = (int) Math.min(left, buf.length);
+            for (int r; n < want; n += r) if ((r = in.read(buf, n, want - n)) < 0) throw new Problem("The file changed while it was being sent. Send it again.");
             if (t != null && t.cancelled) throw new IOException("cancelled");
-            o.write(buf, 0, n);
-            sent += n;
+            to.write(buf, want);
+            left -= want;
             movedAt = SystemClock.elapsedRealtime();
-            if (sent > MAX) throw new Problem("Files can be 2 GB at most.");
-            if (t != null) t.done = sent;
+            if (t != null) t.done = size - left;
         }
     }
 
-    /** Text on the Mac's clipboard, or a small answer like the Shelf list. */
-    static String get(Context c, String path) throws IOException {
-        if (Pairing.prefs(c).getString("ip", null) == null) Link.lookUp(c);
-        try { return fetch(c, path); }
-        catch (Problem e) { throw e; }
-        catch (IOException e) { if (!Link.lookUp(c)) throw e; return fetch(c, path); }
+    private static void spool(InputStream in, File to) throws IOException {
+        if (in == null) throw new FileNotFoundException();
+        try (OutputStream o = new FileOutputStream(to)) {
+            byte[] buf = new byte[256 * 1024];
+            long all = 0;
+            for (int n; (n = in.read(buf)) > 0; o.write(buf, 0, n)) if ((all += n) > MAX) throw new Problem("Files can be 2 GB at most.");
+        }
     }
 
-    private static String fetch(Context ctx, String path) throws IOException {
-        HttpURLConnection c = open(ctx, path);
-        c.setReadTimeout(10_000);
-        try {
-            if (c.getResponseCode() == 404) throw new Problem("Your Mac forgot this phone, or runs an older MyNotch.");
-            if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode());
-            return new String(Wire.readAll(c.getInputStream(), 8_000_000), StandardCharsets.UTF_8);
-        } finally { c.disconnect(); }
+    /** The text on the Mac's clipboard ("clipboard"), or what's on its Shelf ("shelf"). */
+    static String get(Context c, String op) throws IOException {
+        if (Pairing.load(c) == null) throw new Problem("Connect this phone to your Mac first.");
+        try { return fetch(c, op); }
+        catch (Problem | Wire.Rejected e) { throw e; }
+        catch (IOException e) { if (!Link.lookUp(c)) throw e; return fetch(c, op); }
+    }
+
+    private static String fetch(Context c, String op) throws IOException {
+        try (Pipe p = Pipe.ask(c, new JSONObject().put("op", op), 10_000)) {
+            if (!p.head.optBoolean("ok")) throw new Problem("That was copied from a password manager, so it stays on the Mac.");
+            if (p.size() > 8_000_000) throw new Problem("That text is too long.");
+            ByteArrayOutputStream o = new ByteArrayOutputStream();
+            p.each(d -> o.write(d, 0, d.length));
+            return new String(o.toByteArray(), StandardCharsets.UTF_8);
+        } catch (GeneralSecurityException | JSONException e) { throw new IOException(e); }
     }
 }

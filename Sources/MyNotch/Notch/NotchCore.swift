@@ -62,7 +62,7 @@ final class NotchPanel: NSPanel {
 struct Peek: Identifiable, Equatable {
     enum Style { case standard, success, warning, error }
     /// What the alert's glyph draws (see PeekViews.swift). `.symbol` uses `symbol` / `image`.
-    enum Art { case symbol, spark, prompt, water }
+    enum Art { case symbol, spark, prompt, water, toPhone, onPhone }
     let id = UUID()
     var symbol: String
     var image: NSImage? = nil
@@ -98,6 +98,14 @@ struct Peek: Identifiable, Equatable {
     static func claudeNeedsYou(project: String, reason: String) -> Peek {
         Peek(symbol: "asterisk", tint: .claude, title: "Claude needs you", subtitle: "\(project) · \(reason)", tool: .ai, duration: 6,
              style: .warning, sound: NSSound.Name("Tink"), lead: "Claude", short: "Needs you", art: .spark)
+    }
+
+    /// Files on their way to the phone, then there. The little phone in the alert fills with the picture itself.
+    static func toPhone(_ name: String, count: Int, thumb: NSImage?, arrived: Bool) -> Peek {
+        let what = count == 1 ? name : "\(count) files"
+        return Peek(symbol: "iphone", image: thumb, tint: .accentColor, title: arrived ? "\(what) \(count == 1 ? "is" : "are") on your phone" : "Sending \(what) to your phone",
+                    subtitle: arrived ? "In Downloads › MyNotch" : nil, tool: .phone, duration: arrived ? 3.5 : 3, sound: arrived ? NSSound.Name("Pop") : nil,
+                    lead: arrived ? "Sent" : "Sending", short: Fmt.middle(what), art: arrived ? .onPhone : .toPhone, tag: "phone-files")
     }
 
     static func water(everyMinutes m: Int) -> Peek {

@@ -52,7 +52,7 @@ final class Mac {
                 state(c).put("rules", r);
                 version++;
             }
-            // "Never send" has to hold from this second, not from when the Mac confirms.
+            // A block has to hold from this second, not from when the Mac confirms.
             java.util.Set<String> off = new java.util.HashSet<>(Pairing.off(c));
             if (rule.equals("off")) off.add(pkg); else off.remove(pkg);
             Pairing.setOff(c, off);

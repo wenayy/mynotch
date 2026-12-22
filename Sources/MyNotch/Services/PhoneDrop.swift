@@ -5,10 +5,9 @@ import Network
 import SystemConfiguration
 import CryptoKit
 
-/// Files and text between phone and Mac: a tiny HTTP server on the local network. The Android app
-/// uses it directly; an iPhone gets the same through a page in its browser. Files land on the Shelf,
-/// text goes straight to the clipboard. Every request must carry the secret token in its path; the
-/// server only runs while the user has it switched on.
+/// Files and text between phone and Mac: a tiny HTTP server on the local network. Files land on the
+/// Shelf, text goes straight to the clipboard. The Android app seals everything (POST /l and /x, see
+/// PhoneSeal). Browsers can't do that over plain http, so their page (/d/<token>) is off until asked for.
 @Observable
 final class PhoneDrop {
     static let shared = PhoneDrop()
@@ -19,6 +18,8 @@ final class PhoneDrop {
     private(set) var port: UInt16 = 0
     private(set) var receiving = 0             // uploads in flight, for the UI
     private(set) var lastSeen: Date?           // last time the phone page talked to us
+    /// The page for phones without the app. Whatever goes through it can be read by anyone who knows the Wi-Fi password.
+    private(set) var browser = UserDefaults.standard.bool(forKey: "phoneBrowser")
 
     /// Files the user chose to send to the phone; the phone page lists them for download.
     /// Something waiting on the phone page: a file to download, or text to copy.
@@ -29,18 +30,27 @@ final class PhoneDrop {
         var sending = false                    // the Android app has been told to fetch it
         var name: String { url?.lastPathComponent ?? String((text ?? "").prefix(80)) }
     }
-    private(set) var outbox: [Outgoing] = [] { didSet { let o = outbox; lock.withLock { outboxSnapshot = o } } }
+    private(set) var outbox: [Outgoing] = [] { didSet {
+        let o = outbox
+        lock.withLock { outboxSnapshot = o }
+        // Files outlive a restart. Text doesn't: it may be private, and it isn't on the disk yet.
+        UserDefaults.standard.set(o.compactMap { f in f.url.map { [f.id, $0.path] } }, forKey: "phoneOutbox")
+        for gone in oldValue where !o.contains(where: { $0.id == gone.id }) { thumbs[gone.id] = nil; Self.tidy(gone.url) }
+    } }
+    @ObservationIgnored private var thumbs: [String: NSImage] = [:]
+    @ObservationIgnored private var arrived = 0            // files in the batch that's under way
     @ObservationIgnored private let lock = NSLock()
     @ObservationIgnored private var outboxSnapshot: [Outgoing] = []
 
     static let maxFileBytes = 2_000_000_000    // 2 GB per file
     static let maxTextBytes = 1_000_000
-    private static let maxHeaderBytes = 16 * 1024
-    private static let idleTimeout: TimeInterval = 60
 
     @ObservationIgnored private var listener: NWListener?
     @ObservationIgnored private let queue = DispatchQueue(label: "mynotch.phonedrop")
-    @ObservationIgnored private var connections: [ObjectIdentifier: Client] = [:]   // touched on `queue` only
+    // These three are touched on `queue` only.
+    @ObservationIgnored private var connections: [ObjectIdentifier: Client] = [:]
+    @ObservationIgnored fileprivate var known: String?          // address the phone last proved itself from
+    @ObservationIgnored fileprivate var held = 0                // bytes of unproven messages being received
     @ObservationIgnored private(set) var token: String       // written on main, under `lock`
     @ObservationIgnored let incoming = Paths.dir("Shelf").appendingPathComponent(".incoming", isDirectory: true)     // half-received files
 
@@ -57,7 +67,8 @@ final class PhoneDrop {
 
     private init() {
         let d = UserDefaults.standard
-        if let t = d.string(forKey: "phoneDropToken"), t.count >= 20 { token = t } else { token = Self.newToken() }
+        // Before 1.4 the page was always on, so its address has been over the air: start with a new one.
+        if d.object(forKey: "phoneBrowser") != nil, let t = d.string(forKey: "phoneDropToken"), t.count >= 20 { token = t } else { token = Self.newToken() }
         if let k = d.string(forKey: "phoneLinkKey"), k.count >= 32 { linkKey = k } else {
             var bytes = [UInt8](repeating: 0, count: 24)
             _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
@@ -68,6 +79,9 @@ final class PhoneDrop {
         // Whatever is in there was cut off by a quit or crash.
         try? FileManager.default.removeItem(at: incoming)
         try? FileManager.default.createDirectory(at: incoming, withIntermediateDirectories: true)
+        let waiting = (d.array(forKey: "phoneOutbox") as? [[String]] ?? []).filter { $0.count == 2 && FileManager.default.fileExists(atPath: $0[1]) }
+        outbox = waiting.map { Outgoing(id: $0[0], url: URL(fileURLWithPath: $0[1])) }
+        outboxSnapshot = outbox
         if d.bool(forKey: "phoneDropEnabled") { start() }
     }
 
@@ -80,7 +94,14 @@ final class PhoneDrop {
         return t
     }
 
-    /// Locks out every saved page and paired phone. Only "Forget this phone" does this.
+    /// Switching it off also makes every page saved on a phone useless, for good.
+    func allowBrowser(_ on: Bool) {
+        browser = on
+        UserDefaults.standard.set(on, forKey: "phoneBrowser")
+        if !on { changeToken() }
+    }
+
+    /// Locks out every saved page.
     func changeToken() {
         let t = Self.newToken()
         lock.withLock { token = t }
@@ -100,7 +121,14 @@ final class PhoneDrop {
     }
 
     private func listen(at index: Int) {
-        guard index < Self.ports.count else { error = "Ports 51515–51518 are all busy"; return }
+        guard index < Self.ports.count else {
+            error = "Ports 51515–51518 are all busy. Trying again every 30 seconds."
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                guard let self, self.listener == nil, UserDefaults.standard.bool(forKey: "phoneDropEnabled") else { return }
+                self.listen(at: 0)
+            }
+            return
+        }
         // No allowLocalEndpointReuse: with SO_REUSEPORT a second process could share the port
         // and silently take half the uploads.
         guard let l = try? NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: Self.ports[index])!) else { return listen(at: index + 1) }
@@ -111,6 +139,7 @@ final class PhoneDrop {
                 switch state {
                 case .ready:
                     self.port = l.port?.rawValue ?? 0
+                    self.error = nil
                     self.running = true
                     self.startLinkTimer()
                 case .failed(let err):
@@ -229,8 +258,10 @@ final class PhoneDrop {
     // MARK: Connections (all on `queue`)
 
     private func accept(_ c: NWConnection) {
-        guard connections.count < 64 else { return c.cancel() }      // nobody needs more; a hostile device might try
-        let client = Client(connection: c, owner: self)
+        // A hostile device may try to use up every place. The phone's own address always gets in.
+        let host = if case .hostPort(let h, _) = c.endpoint { "\(h)" } else { "" }
+        guard connections.values.filter({ $0.host == host }).count < 16, connections.count < 64 || host == known else { return c.cancel() }
+        let client = Client(connection: c, owner: self, host: host)
         connections[ObjectIdentifier(client)] = client
         client.start(on: queue)
     }
@@ -308,19 +339,28 @@ final class PhoneDrop {
             PhoneLink.shared.send(["c": "get", "id": o.id, "name": o.name.precomposedStringWithCanonicalMapping, "size": size], ttl: 60)
         }
         guard news else { return }
-        PeekCenter.shared.post(Peek(symbol: "arrow.up", tint: .accentColor, title: waiting.count == 1 ? "Sending \(waiting[0].name)" : "Sending \(waiting.count) files",
-                                    subtitle: nil, tool: .phone, duration: 3, lead: "Phone", short: "Sending…", tag: "phone-files"))
+        for o in waiting where thumbs[o.id] == nil { ShelfStore.picture(of: o.url!) { i in if let i, self.outbox.contains(where: { $0.id == o.id }) { self.thumbs[o.id] = i } } }
+        PeekCenter.shared.post(.toPhone(waiting[0].name, count: waiting.count, thumb: nil, arrived: false))
     }
 
     func delivered(_ id: String, ok: Bool, why: String?) {
         guard let o = outbox.first(where: { $0.id == id }) else { return }
+        let thumb = thumbs[id]
         outbox.removeAll { $0.id == id }
         let more = outbox.contains { $0.sending }
+        if ok { arrived += 1 }
         if ok, more { return }                 // one alert for the lot
-        PeekCenter.shared.post(ok ? Peek(symbol: "checkmark", tint: .callGreen, title: "\(o.name) is on your phone", subtitle: "In Downloads › MyNotch", tool: .phone,
-                                         duration: 3.5, sound: NSSound.Name("Pop"), lead: "Phone", short: "Received", tag: "phone-files")
+        defer { if !more { arrived = 0 } }
+        PeekCenter.shared.post(ok ? .toPhone(o.name, count: arrived, thumb: thumb, arrived: true)
                                   : Peek(symbol: "exclamationmark.triangle.fill", tint: .orange, title: "Couldn't send \(o.name)", subtitle: why ?? "Try again", tool: .phone,
                                          duration: 5, lead: "Phone", short: "Not sent", tag: "phone-files"))
+    }
+
+    /// Zips made for sending a folder are ours to throw away.
+    private static func tidy(_ u: URL?) {
+        guard let dir = u?.deletingLastPathComponent(), dir.lastPathComponent.hasPrefix("mynotch-"),
+              dir.deletingLastPathComponent().standardizedFileURL == FileManager.default.temporaryDirectory.standardizedFileURL else { return }
+        try? FileManager.default.removeItem(at: dir)
     }
 
     private static func zipped(_ folder: URL) -> URL? {
@@ -378,8 +418,9 @@ final class PhoneDrop {
         return DispatchQueue.main.sync { ShelfStore.shared.items.first { $0.id == u }?.url }
     }
 
-    fileprivate func macClipboard() -> String {
-        DispatchQueue.main.sync { NSPasteboard.general.string(forType: .string) ?? "" }
+    /// Nil for something a password manager put there.
+    fileprivate func macClipboard() -> String? {
+        DispatchQueue.main.sync { ClipboardService.isSecret(NSPasteboard.general) ? nil : NSPasteboard.general.string(forType: .string) ?? "" }
     }
 
     fileprivate func deliver(text: String) {
@@ -401,7 +442,9 @@ final class PhoneDrop {
 
     /// Strips paths and characters Finder dislikes; never returns an empty or hidden name.
     static func sanitize(_ raw: String) -> String {
-        var name = (raw.removingPercentEncoding ?? raw).components(separatedBy: CharacterSet(charactersIn: "/\\:\0\r\n")).last ?? ""
+        var name = raw.components(separatedBy: CharacterSet(charactersIn: "/\\:\0\r\n")).last ?? ""
+        // Invisible characters can make "gnp.command" read as "dnammoc.png".
+        name.unicodeScalars.removeAll { $0.properties.generalCategory == .control || $0.properties.isBidiControl }
         name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         while name.hasPrefix(".") { name.removeFirst() }
         if name.count > 120 {
@@ -412,8 +455,9 @@ final class PhoneDrop {
     }
 }
 
-/// One HTTP/1.1 request per connection (`Connection: close`) — enough for a browser upload page.
+/// One HTTP/1.1 request per connection (`Connection: close`).
 private final class Client {
+    let host: String
     private let c: NWConnection
     private weak var owner: PhoneDrop?
     private var header = Data()
@@ -423,11 +467,13 @@ private final class Client {
     private var finalName = ""
     private var textBody: Data?
     private var isLink = false          // body is a sealed PhoneLink message, not clipboard text
+    private var sealed: Sealed?         // body is a sealed transfer
+    private var held = 0
     private var timer: DispatchSourceTimer?
     private var done = false
     private var counted = false
 
-    init(connection: NWConnection, owner: PhoneDrop) { c = connection; self.owner = owner }
+    init(connection: NWConnection, owner: PhoneDrop, host: String) { c = connection; self.owner = owner; self.host = host }
 
     func start(on q: DispatchQueue) {
         c.stateUpdateHandler = { [weak self] s in
@@ -437,17 +483,18 @@ private final class Client {
         let t = DispatchSource.makeTimerSource(queue: q)
         t.setEventHandler { [weak self] in self?.close() }
         timer = t
-        touch()
+        allow(10)              // to say what it wants; dribbling bytes doesn't buy more time
         t.resume()
         readHeader()
     }
 
-    private func touch() { timer?.schedule(deadline: .now() + 60) }
+    private func allow(_ seconds: Double) { timer?.schedule(deadline: .now() + seconds) }
+    private func touch() { allow(60) }
 
     private func readHeader() {
         c.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, eof, err in
             guard let self, !self.done else { return }
-            if let data { self.header.append(data); self.touch() }
+            if let data { self.header.append(data) }
             if let r = self.header.range(of: Data("\r\n\r\n".utf8)) {
                 let rest = self.header.subdata(in: r.upperBound..<self.header.count)
                 self.header = self.header.subdata(in: 0..<r.lowerBound)
@@ -481,16 +528,28 @@ private final class Client {
         if path.count == 1, path[0] == "l" {
             guard method == "POST", let len = headers["content-length"].flatMap(Int.init), len > 0 else { return respond(400, "Bad request") }
             guard len <= PhoneLink.maxBody else { return respond(413, "Too long") }
+            guard hold(len) else { return respond(503, "Busy") }
             isLink = true
             textBody = Data()
             remaining = len
+            allow(30)
             return consume(leftover)
         }
+        // /x – a file or text from or for the Android app, sealed too.
+        if path.count == 1, path[0] == "x" {
+            guard method == "POST", let len = headers["content-length"].flatMap(Int.init), len > 4 else { return respond(400, "Bad request") }
+            sealed = Sealed()
+            remaining = len
+            return unseal(leftover)
+        }
 
-        // /d/<token>[/file|/text]
-        guard path.count >= 2, path[0] == "d", owner.isValid(token: path[1]) else { return respond(404, "Not found") }
+        // /d/<token>[/file|/text] – the browser page
+        guard path.count >= 2, path[0] == "d" else { return respond(404, "Not found") }
+        guard owner.browser else { return respond(403, PhonePage.off, type: "text/html; charset=utf-8") }
+        guard owner.isValid(token: path[1]) else { return respond(404, "Not found") }
         let action = path.count >= 3 ? path[2] : ""
 
+        touch()
         owner.seen()
         if method == "GET" {
             switch action {
@@ -519,7 +578,7 @@ private final class Client {
                 let d = (try? JSONSerialization.data(withJSONObject: owner.shelf())).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
                 return respond(200, d, type: "application/json")
             case "clipboard":
-                return respond(200, owner.macClipboard())
+                return respond(200, owner.macClipboard() ?? "")
             case "get":
                 guard path.count >= 4, let url = owner.outgoing().first(where: { $0.id == path[3] })?.url ?? owner.shelfFile(String(path[3]))
                 else { return respond(404, "Not found") }
@@ -538,22 +597,54 @@ private final class Client {
             remaining = len
             consume(leftover)
         case "file":
-            guard len > 0 else { return respond(400, "Empty file") }
-            guard len <= PhoneDrop.maxFileBytes else { return respond(413, "File too large (2 GB max)") }
             var name = "From phone"
             for kv in query.split(separator: "&") where kv.hasPrefix("name=") { name = String(kv.dropFirst(5)) }
-            if let free = (try? owner.incoming.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage,
-               free > 0, free < Int64(len) + 500_000_000 { return respond(507, "Disk full") }
-            finalName = PhoneDrop.sanitize(name.replacingOccurrences(of: "+", with: " "))
-            let url = owner.incoming.appendingPathComponent(UUID().uuidString)
-            guard FileManager.default.createFile(atPath: url.path, contents: nil),
-                  let h = try? FileHandle(forWritingTo: url) else { return respond(500, "Can't write file") }
-            sink = h; sinkURL = url; remaining = len
-            counted = true; owner.uploadBegan()
+            name = name.replacingOccurrences(of: "+", with: " ")
+            guard receive(name.removingPercentEncoding ?? name, len) else { return }
+            remaining = len
             consume(leftover)
         default:
             respond(404, "Not found")
         }
+    }
+
+    /// Unproven messages may use 32 MB together, whoever sends them.
+    private func hold(_ n: Int) -> Bool {
+        guard let owner, owner.held + n <= 32_000_000 || host == owner.known else { return false }
+        owner.held += n; held = n
+        return true
+    }
+
+    /// Opens a place for a file. Says no by itself if it can't.
+    private func receive(_ name: String, _ size: Int) -> Bool {
+        guard let owner else { return false }
+        guard size > 0 else { respond(400, "Empty file"); return false }
+        guard size <= PhoneDrop.maxFileBytes else { respond(413, "File too large (2 GB max)"); return false }
+        if let free = (try? owner.incoming.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage,
+           free > 0, free < Int64(size) + 500_000_000 { respond(507, "Disk full"); return false }
+        finalName = PhoneDrop.sanitize(name)
+        let url = owner.incoming.appendingPathComponent(UUID().uuidString)
+        guard FileManager.default.createFile(atPath: url.path, contents: nil),
+              let h = try? FileHandle(forWritingTo: url) else { respond(500, "Can't write file"); return false }
+        sink = h; sinkURL = url
+        counted = true; owner.uploadBegan()
+        return true
+    }
+
+    /// Puts what was received where it belongs. False if the disk wouldn't have it.
+    private func keep() -> Bool {
+        if let sink, let url = sinkURL {
+            try? sink.close(); self.sink = nil
+            // What macOS does to every download: an app or script in disguise gets checked before it can run.
+            var u = url, mark = URLResourceValues()
+            mark.quarantineProperties = [kLSQuarantineAgentNameKey as String: "MyNotch", kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String]
+            try? u.setResourceValues(mark)
+            let dest = ShelfStore.shared.uniqueURL(for: finalName)
+            guard (try? FileManager.default.moveItem(at: url, to: dest)) != nil else { return false }
+            sinkURL = nil
+            owner?.deliver(file: dest)
+        } else if let textBody { owner?.deliver(text: String(decoding: textBody, as: UTF8.self)) }
+        return true
     }
 
     private func consume(_ data: Data) {
@@ -567,33 +658,162 @@ private final class Client {
         if remaining == 0 { return complete() }
         c.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, eof, err in
             guard let self, !self.done else { return }
-            if let data, !data.isEmpty { self.touch(); self.consume(data) }
+            if let data, !data.isEmpty { if !self.isLink { self.touch() }; self.consume(data) }
             else if eof || err != nil { self.fail(nil, nil) }   // phone went away mid-upload
             else { self.consume(Data()) }
         }
     }
 
     private func complete() {
-        if let sink, let url = sinkURL {
-            try? sink.close(); self.sink = nil
-            let dest = ShelfStore.shared.uniqueURL(for: finalName)
-            guard (try? FileManager.default.moveItem(at: url, to: dest)) != nil else { return fail(500, "Can't write file") }
-            sinkURL = nil
-            owner?.deliver(file: dest)
-        } else if isLink, let body = textBody {
+        if isLink, let body = textBody {
+            textBody = nil
             let q = owner?.linkQueue
+            touch()
             DispatchQueue.main.async {
                 PhoneLink.shared.handle(body) { [self] answer in        // a poll is answered up to 25 s later
-                    q?.async { if let answer { self.respondData(answer, type: "application/octet-stream") } else { self.respond(403, "Not paired") } }
+                    q?.async {
+                        if let answer { self.owner?.known = self.host; self.respondData(answer, type: "application/octet-stream") } else { self.respond(403, "Not paired") }
+                    }
                 }
             }
             return
-        } else if let body = textBody {
-            guard let text = String(data: body, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            else { return respond(400, "Empty text") }
-            owner?.deliver(text: text)
         }
-        respond(200, "ok")
+        if let textBody, String(data: textBody, encoding: .utf8)?.contains(where: { !$0.isWhitespace }) != true { return respond(400, "Empty text") }
+        if keep() { respond(200, "ok") } else { fail(500, "Can't write file") }
+    }
+
+    // MARK: Sealed transfers
+    //
+    // Request:  4-byte length, a sealed message {n, t, dev, op, …}, then the content in sealed pieces.
+    // Answer:   16 bytes of salt, 4-byte length, a sealed {n, ok, …}, then content the same way.
+
+    private struct Sealed {
+        var buf = Data()
+        var o: PhoneLink.Opened?
+        var pieces: PhoneSeal.Pieces?
+        var left = 0                            // content still to come, unsealed size
+    }
+
+    private func unseal(_ data: Data) {
+        guard var x = sealed, let owner else { return close() }
+        guard data.count <= remaining else { return respond(400, "Bad request") }
+        remaining -= data.count
+        x.buf.append(data)
+        if x.o == nil {
+            if x.buf.count >= 4 {
+                let n = x.buf.prefix(4).reduce(0) { $0 << 8 | Int($1) }
+                guard n >= 28, n <= 64 * 1024, n <= x.buf.count - 4 + remaining else { return respond(400, "Bad request") }
+                if x.buf.count >= 4 + n {
+                    let box = Data(x.buf.dropFirst(4).prefix(n))
+                    x.buf = Data(x.buf.dropFirst(4 + n))
+                    sealed = x
+                    let q = owner.linkQueue
+                    DispatchQueue.main.async {
+                        let v = PhoneLink.shared.open(box)
+                        q.async { [self] in admit(v) }
+                    }
+                    return
+                }
+            }
+        } else {
+            var at = x.buf.startIndex
+            while x.left > 0 {
+                let n = min(x.left, PhoneSeal.piece)
+                guard x.buf.endIndex - at >= n + PhoneSeal.tag else { break }
+                guard let plain = try? x.pieces?.open(x.buf[at..<at + n + PhoneSeal.tag]) else { return fail(400, "Damaged") }
+                if let sink { do { try sink.write(contentsOf: plain) } catch { return fail(507, "Disk full") } } else { textBody?.append(plain) }
+                at += n + PhoneSeal.tag
+                x.left -= n
+            }
+            x.buf = Data(x.buf[at...])
+            if x.left == 0 { sealed = x; return finishUnsealing() }
+        }
+        sealed = x
+        guard remaining > 0 else { return fail(400, "Cut short") }
+        c.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [weak self] data, _, eof, err in
+            guard let self, !self.done else { return }
+            if let data, !data.isEmpty { if self.sealed?.o != nil { self.touch() }; self.unseal(data) }
+            else if eof || err != nil { self.fail(nil, nil) }
+            else { self.unseal(Data()) }
+        }
+    }
+
+    private func admit(_ v: PhoneLink.Verdict) {
+        guard !done, let owner, var x = sealed else { return }
+        let o: PhoneLink.Opened
+        switch v {
+        case .stranger: return respond(403, "Not paired")
+        case .late(let l): sealed?.o = l; return answer(["ok": false, "late": true])
+        case .fine(let f): o = f
+        }
+        owner.known = host
+        touch()
+        x.o = o
+        let size = o.msg["size"] as? Int ?? 0
+        switch o.msg["op"] as? String {
+        case "file":
+            guard receive(o.msg["name"] as? String ?? "", size) else { return }
+        case "text":
+            guard size > 0, size <= PhoneDrop.maxTextBytes else { return respond(413, "Text too long") }
+            textBody = Data()
+        default:
+            sealed = x
+            guard remaining == 0, x.buf.isEmpty else { return respond(400, "Bad request") }
+            return give(o)
+        }
+        guard remaining + x.buf.count == size + PhoneSeal.tag * ((size + PhoneSeal.piece - 1) / PhoneSeal.piece) else { return fail(400, "Bad request") }
+        x.left = size
+        x.pieces = o.seal.incoming(o.id)
+        sealed = x
+        unseal(Data())
+    }
+
+    private func finishUnsealing() {
+        if keep() { answer(["ok": true]) } else { fail(500, "Can't write file") }
+    }
+
+    private func give(_ o: PhoneLink.Opened) {
+        guard let owner else { return }
+        switch o.msg["op"] as? String {
+        case "may":         // asked before every upload, because an answer halfway through one tends to get lost
+            let free = (try? owner.incoming.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage ?? 0
+            answer(free > 0 && free < Int64(o.msg["for"] as? Int ?? 0) + 500_000_000 ? ["ok": false, "why": "full"] : ["ok": true])
+        case "shelf":
+            answer(["ok": true], (try? JSONSerialization.data(withJSONObject: owner.shelf())) ?? Data("[]".utf8))
+        case "clipboard":
+            if let t = owner.macClipboard() { answer(["ok": true], Data(t.utf8.prefix(8_000_000))) } else { answer(["ok": false, "why": "secret"]) }
+        case "get":
+            let id = o.msg["id"] as? String ?? ""
+            guard let url = owner.outgoing().first(where: { $0.id == id })?.url ?? owner.shelfFile(id), let h = try? FileHandle(forReadingFrom: url),
+                  let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize else { return answer(["ok": false, "why": "gone"]) }
+            answer(["ok": true], size: size) { n in try h.read(upToCount: n) }
+        default: respond(400, "Bad request")
+        }
+    }
+
+    private func answer(_ head: [String: Any], _ body: Data = Data()) {
+        var rest = body
+        answer(head, size: body.count) { n in defer { rest = Data(rest.dropFirst(n)) }; return Data(rest.prefix(n)) }
+    }
+
+    /// Reads and seals 256 KB at a time, so a big video never sits in memory.
+    private func answer(_ head: [String: Any], size: Int, _ read: @escaping (Int) throws -> Data?) {
+        guard !done, let o = sealed?.o else { return }
+        let salt = PhoneSeal.random(16)
+        var pieces = o.seal.outgoing(o.id, salt), left = size
+        let h = head.merging(["n": o.id, "t": (Date().timeIntervalSince1970 * 1000).rounded(), "size": size]) { $1 }
+        guard let d = try? JSONSerialization.data(withJSONObject: h), let first = try? pieces.seal(d) else { return close() }
+        let total = 16 + 4 + first.count + size + PhoneSeal.tag * ((size + PhoneSeal.piece - 1) / PhoneSeal.piece)
+        let http = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: \(total)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        func pump() {
+            guard !done, left > 0 else { return close() }
+            let n = min(left, PhoneSeal.piece)
+            // Shorter than it was when we started: the phone sees that it's incomplete.
+            guard let chunk = try? read(n), chunk.count == n, let box = try? pieces.seal(chunk) else { return close() }
+            left -= n
+            c.send(content: box, completion: .contentProcessed { [self] err in if err != nil { close() } else { touch(); pump() } })
+        }
+        c.send(content: Data(http.utf8) + salt + PhoneSeal.length(first.count) + first, completion: .contentProcessed { [self] err in if err != nil { close() } else { pump() } })
     }
 
     /// Drops a half-written file so a cancelled upload never leaves junk on the Shelf folder.
@@ -638,7 +858,7 @@ private final class Client {
         if code >= 400, sinkURL != nil { try? sink?.close(); sink = nil; try? FileManager.default.removeItem(at: sinkURL!); sinkURL = nil }
         let b = Data(body.utf8)
         let reason = [200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 411: "Length Required",
-                      413: "Payload Too Large", 431: "Request Header Fields Too Large", 500: "Internal Server Error", 507: "Insufficient Storage"][code] ?? "Error"
+                      413: "Payload Too Large", 431: "Request Header Fields Too Large", 500: "Internal Server Error", 503: "Service Unavailable", 507: "Insufficient Storage"][code] ?? "Error"
         let head = "HTTP/1.1 \(code) \(reason)\r\nContent-Type: \(type)\r\nContent-Length: \(b.count)\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
         c.send(content: Data(head.utf8) + b, completion: .contentProcessed { [weak self] _ in self?.close() })
     }
@@ -649,6 +869,7 @@ private final class Client {
         timer?.cancel(); timer = nil
         if sinkURL != nil { try? sink?.close(); sink = nil; try? FileManager.default.removeItem(at: sinkURL!); sinkURL = nil }
         if counted { owner?.uploadEnded(); counted = false }
+        owner?.held -= held; held = 0
         c.stateUpdateHandler = nil
         c.cancel()
         owner?.finished(self)
@@ -656,6 +877,11 @@ private final class Client {
 }
 
 private enum PhonePage {
+    static let off = """
+    <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MyNotch</title>
+    <style>body{margin:0;background:#000;color:#f5f5f7;font:17px/1.45 -apple-system,system-ui,sans-serif}main{max-width:420px;margin:0 auto;padding:64px 24px}h1{font-size:24px;margin:0 0 10px}p{color:#a1a1a6;margin:0 0 14px}</style></head>
+    <body><main><h1>The browser page is off</h1><p>On your Mac, open MyNotch Settings, choose Phone, and turn on "Page for phones without the app". Then scan the code again.</p><p>On Android, the MyNotch app does more and encrypts everything.</p></main></body></html>
+    """
     static let html = """
     <!doctype html><html><head><meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">

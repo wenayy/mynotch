@@ -273,10 +273,11 @@ final class ConverterStore {
                 self.working = false
                 withAnimation { self.result = r }
                 if !r.outputs.isEmpty {
-                    PeekCenter.shared.post(Peek(symbol: "checkmark.circle.fill", tint: .green,
+                    PeekCenter.shared.post(Peek(symbol: "arrow.triangle.2.circlepath", tint: .accentColor,
                                                 title: "Converted \(r.outputs.count) file\(r.outputs.count == 1 ? "" : "s")",
                                                 subtitle: r.outputs.first?.lastPathComponent, tool: .convert, duration: 3,
-                                                style: .success, sound: NSSound.Name("Pop"), short: "Converted"))
+                                                style: .success, sound: NSSound.Name("Pop"), lead: "Converted",
+                                                short: r.outputs.count == 1 ? Fmt.middle(r.outputs[0].lastPathComponent) : "\(r.outputs.count) files"))
                 }
             }
         }

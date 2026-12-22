@@ -2,14 +2,14 @@
 // The Mac's address on a phone hotspot changes every time the hotspot restarts, so a Home Screen
 // bookmark of http://<ip>:51515/... goes dead. This Worker only remembers the Mac's current local
 // IP + port; the phone opens https://<worker>/m/<id>#<token>, the page looks the address up and
-// jumps there. Files never pass through here, and the page token stays in the #fragment, which
-// browsers don't send to servers.
+// jumps there. Files, messages and calls never pass through here, and every secret stays in the
+// #fragment, which browsers don't send to servers.
 //
 //   POST /set     {key, ip, port}  Mac reports its address. id = first 32 hex of sha256(key), so
 //                                  only the holder of the key can change that id's address.
 //   GET  /a/<id>  {ip, port, t}    current address (t = last report, ms)
 //   GET  /m/<id>                   launcher page
-//   GET  /p/<id>                   pairing page for the Android app; #<token>.<key> never leaves the phone
+//   GET  /p/<id>                   pairing page for the Android app; #<page token or ->.<one-time code> never leaves the phone
 //   GET  /mynotch.apk              the Android app (static file, built by scripts/android.sh)
 import ICON from "./icon.js";
 import { DurableObject } from "cloudflare:workers";
@@ -45,16 +45,28 @@ function privateIPv4(ip) {
   return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
 }
 
+// Only our own script may run, nobody may put these pages in a frame, and always over https.
+const SAFE = { "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "strict-transport-security": "max-age=31536000" };
+function page(html) {
+  const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+  return new Response(html.replace("<script>", `<script nonce="${nonce}">`), { headers: {
+    ...SAFE, "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY",
+    "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+  } });
+}
+
 const json = (o, status = 200) => new Response(JSON.stringify(o), {
-  status, headers: { "content-type": "application/json", "cache-control": "no-store" },
+  status, headers: { ...SAFE, "content-type": "application/json", "cache-control": "no-store" },
 });
 
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     const p = url.pathname.split("/").filter(Boolean);
+    if (url.protocol === "http:" && url.hostname.endsWith(".workers.dev")) return Response.redirect("https:" + url.href.slice(5), 301);
 
     if (req.method === "POST" && url.pathname === "/set") {
+      if (!(await env.SETS.limit({ key: req.headers.get("cf-connecting-ip") || "?" })).success) return json({ error: "slow down" }, 429);
       let body;
       try { body = await req.json(); } catch { return json({ error: "bad json" }, 400); }
       const { key, ip, port } = body || {};
@@ -72,11 +84,11 @@ export default {
     }
 
     if (req.method === "GET" && p[0] === "m" && ID.test(p[1] || "") && p.length === 2) {
-      return new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+      return page(PAGE);
     }
 
     if (req.method === "GET" && p[0] === "p" && ID.test(p[1] || "") && p.length === 2) {
-      return new Response(PAIR, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer" } });
+      return page(PAIR);
     }
 
     if (req.method === "GET" && url.pathname === "/.well-known/assetlinks.json") {
@@ -153,16 +165,16 @@ details{margin-top:14px;color:#a1a1a6;font-size:15px}summary{color:#f5f5f7;paddi
 <section><h2>1. Install the app</h2><p>Open the download and allow installs from your browser if Android asks.</p><a class="get" href="/mynotch.apk">Download MyNotch for Android</a>
 <details><summary>"App blocked to protect your device"?</summary><p>In some countries, India included, Google blocks every app that reads notifications when it comes from a browser. Install it from your Mac by USB cable instead: turn on USB debugging on the phone, then run <code>./scripts/android.sh install</code> in the MyNotch project. Leave Play Protect on.</p></details></section>
 <section><h2>2. Connect</h2><p>Come back to this page after installing.</p><a class="go" id="go">Connect this phone</a></section>
-<p>Only want files and text? <a class="in" id="web">Use the browser, no app</a></p>
+<p id="nope">Only want files and text? <a class="in" id="web">Use the browser, no app</a></p>
 </div></main><script>
 (()=>{
   const id=location.pathname.split('/')[2], s=location.hash.slice(1), $=x=>document.getElementById(x);
   const stop=(h,m)=>{$('h').textContent=h;$('m').textContent=m;$('steps').remove()};
   if(!/^[A-Za-z0-9_-]+[.][A-Za-z0-9_-]+$/.test(s))return stop('Scan the code again','Open the Phone tab in MyNotch on your Mac and scan the code there.');
-  // iPhones don't let apps read calls and notifications. Files and text work in the browser, with the same code.
-  const web='/m/'+id+'#'+s.split('.')[0];
-  if(!/Android/i.test(navigator.userAgent))return location.replace(web);
-  $('web').href=web;
+  // iPhones don't let apps read calls and notifications. Files and text work in the browser, if that's switched on.
+  const tok=s.split('.')[0], web='/m/'+id+'#'+tok, android=/Android/i.test(navigator.userAgent);
+  if(!android)return tok==='-'?stop('One switch first','The app is for Android. For files and text in this browser, click "Turn on" next to iPhone under the code on your Mac, then scan again.'):location.replace(web);
+  if(tok==='-')$('nope').remove();else $('web').href=web;
   // Handed only to our app, by package name, so no other app can catch the key.
   $('go').href='intent://pair/'+id+'/'+s+'#Intent;scheme=mynotch;package=com.vinay.mynotch.phone;end';
 })();

@@ -43,7 +43,7 @@ public final class NoteService extends NotificationListenerService implements Li
     Finder finder;
     private Shots shots;
     private final BroadcastReceiver moments = new BroadcastReceiver() {
-        @Override public void onReceive(Context c, Intent i) { if (link != null) link.maybeBack(); }
+        @Override public void onReceive(Context c, Intent i) { if (link != null) link.maybeBack(!Intent.ACTION_SCREEN_ON.equals(i.getAction())); }
     };
 
     @Override public void onListenerConnected() {
@@ -89,8 +89,8 @@ public final class NoteService extends NotificationListenerService implements Li
 
     @Override public void onNotificationPosted(StatusBarNotification n, RankingMap ranking) {
         if (link == null) return;
-        if (Calls.isCall(n.getNotification())) { calls.posted(n); return; }
         try {
+            if (Calls.isCall(n.getNotification())) { calls.posted(n); return; }
             JSONObject o = describe(n, ranking);
             if (o == null) return;
             String content = content(n, o);
@@ -106,7 +106,8 @@ public final class NoteService extends NotificationListenerService implements Li
     private static String content(StatusBarNotification s, JSONObject o) throws JSONException {
         Parcelable[] m = s.getNotification().extras.getParcelableArray(Notification.EXTRA_MESSAGES);
         long at = m != null && m.length > 0 && m[m.length - 1] instanceof Bundle ? ((Bundle) m[m.length - 1]).getLong("time") : 0;
-        return at + "\n" + o.getString("title") + "\n" + o.getString("text");
+        // The words themselves too: two hidden codes in a row look the same from outside.
+        return at + "\n" + o.getString("title") + "\n" + o.getString("text") + "\n" + text(s.getNotification().extras, Notification.EXTRA_TEXT);
     }
 
     private StatusBarNotification[] showing() { try { return getActiveNotifications(); } catch (RuntimeException e) { return null; } }
@@ -117,12 +118,30 @@ public final class NoteService extends NotificationListenerService implements Li
 
     @Override public void onNotificationRemoved(StatusBarNotification n) {
         if (link == null) return;
-        if (Calls.isCall(n.getNotification())) { calls.removed(n); return; }
+        try { if (Calls.isCall(n.getNotification())) { calls.removed(n); return; } } catch (RuntimeException e) { return; }
         synchronized (sent) { if (sent.remove(n.getKey()) == null) return; }
         try { link.send(new JSONObject().put("e", "gone").put("key", n.getKey())); } catch (JSONException ignored) { }
     }
 
     @Override public boolean urgent() { return calls.ringing(); }
+    @Override public void connected() { if (shots != null) shots.catchUp(); }
+
+    /** Android sometimes drops a listener for good, for instance after an update, while the permission stays on.
+     *  Any change to one of our components makes it look again, so flip one that does nothing.
+     *  Never the service itself: switching that off would take the permission away. */
+    static void revive(Context c) {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (live != null || !Permissions.notes(c) || now - revived < 60_000) return;
+        revived = now;
+        PackageManager pm = c.getPackageManager();
+        ComponentName spare = new ComponentName(c, Spare.class);
+        boolean on = pm.getComponentEnabledSetting(spare) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED;
+        try { pm.setComponentEnabledSetting(spare, on ? PackageManager.COMPONENT_ENABLED_STATE_DISABLED : PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP); }
+        catch (RuntimeException ignored) { }
+    }
+    private static long revived = -60_000;
+
+    public static final class Spare extends BroadcastReceiver { @Override public void onReceive(Context c, Intent i) { } }
 
     @Override public JSONObject snapshot() throws JSONException {
         JSONArray notes = new JSONArray();
@@ -175,6 +194,16 @@ public final class NoteService extends NotificationListenerService implements Li
             Notification.Action a = n.actions[i];
             if (a == null || a.title == null || a.actionIntent == null) continue;
             actions.put(new JSONObject().put("i", i).put("title", clip(a.title.toString(), 40)).put("reply", replyInput(a) != null));
+        }
+        if (Prefs.on(this, "hideCodes", true)) {
+            StringBuilder labels = new StringBuilder();         // "Copy 123456"
+            for (int i = 0; i < actions.length(); i++) labels.append('\n').append(actions.getJSONObject(i).getString("title"));
+            String around = text(x, Notification.EXTRA_BIG_TEXT) + "\n" + sender + "\n" + text(x, Notification.EXTRA_SUB_TEXT) + "\n" + text(x, Notification.EXTRA_SUMMARY_TEXT);
+            if (Codes.in(body, title + "\n" + around + labels) || Codes.in(title + "\n" + body + labels, around)) {
+                if (Codes.in(title, body + "\n" + around)) title = appName(this, pkg);
+                body = "Code hidden. It's on your phone.";
+                actions = new JSONArray();
+            }
         }
         return new JSONObject().put("key", s.getKey()).put("pkg", pkg).put("app", appName(this, pkg))
                 .put("title", clip(title, 200)).put("text", clip(body, 2000)).put("time", s.getPostTime())
@@ -245,6 +274,8 @@ public final class NoteService extends NotificationListenerService implements Li
         StatusBarNotification[] found = getActiveNotifications(new String[]{c.getString("key")});
         if (found == null || found.length == 0) return false;
         Notification.Action a = found[0].getNotification().actions[c.getInt("i")];
+        // The phone would ask for your PIN before doing this one. So do we.
+        if (android.os.Build.VERSION.SDK_INT >= 31 && a.isAuthenticationRequired() && getSystemService(android.app.KeyguardManager.class).isDeviceLocked()) return false;
         if (c.getString("c").equals("action")) { fire(this, a.actionIntent); return true; }
         RemoteInput input = replyInput(a);
         if (!c.getString("c").equals("reply") || input == null) return false;
