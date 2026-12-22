@@ -82,11 +82,12 @@ The buttons in the Phone tab:
 
 | Button | What it does |
 |---|---|
-| **Text** | Write a text message |
-| **Find phone** | Makes the phone ring out loud, even on silent |
-| **Send** | Sends files, or what you last copied, to the phone |
+| **Pencil** | Write a text message |
+| **Bell** | Find my phone: rings the phone out loud, even on silent |
+| **Arrow** | Sends files, or what you last copied, to the phone |
 | **Clear all** | Clears the notifications on the Mac and the phone |
-| **⋯** | Choose which apps pop up, connect another phone, forget this one |
+| **Apps** | Choose which apps pop up |
+| **⋯** | Pause alerts, connect another phone, forget this one |
 
 The ⋯ on a notification first lists that app's own buttons (Mark as read, Mute…), then asks which of its notifications may pop up:
 

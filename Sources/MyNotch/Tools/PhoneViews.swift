@@ -130,23 +130,19 @@ struct PhoneView: View {
             Text(status).font(.system(size: 11)).foregroundStyle(Theme.secondary).lineLimit(1)
             Spacer()
             if page == .list {
-                PillButton(title: "Text", symbol: "square.and.pencil") { page = .write }.help("Write a text message. Your phone sends it.")
-                PillButton(title: link.ringingPhone ? "Stop" : "Find phone", symbol: link.ringingPhone ? "stop.fill" : "bell.fill", prominent: link.ringingPhone) { link.toggleFinding() }
-                    .disabled(!link.connected && !link.ringingPhone).help("Makes the phone ring out loud, even on silent, so you can find it")
+                IconButton(symbol: "square.and.pencil", size: 11, help: "Write a text message. Your phone sends it.") { page = .write }
+                IconButton(symbol: link.ringingPhone ? "bell.slash.fill" : "bell.and.waves.left.and.right.fill", size: 11, active: link.ringingPhone,
+                           help: link.ringingPhone ? "Stop ringing" : "Find my phone: rings out loud, even on silent") { link.toggleFinding() }
+                    .disabled(!link.connected && !link.ringingPhone)
                 Menu {
                     Button("Files…") { sendFiles() }
                     Button("What I copied") { sendClipboard() }
-                } label: {
-                    HStack(spacing: 5) { Image(systemName: "arrow.up").font(.system(size: 10, weight: .bold)); Text("Send").font(.system(size: 11, weight: .semibold)) }
-                        .padding(.horizontal, 10).padding(.vertical, 5).background(Capsule().fill(Color.white.opacity(0.09))).contentShape(Capsule())
-                }
+                } label: { Image(systemName: "arrow.up.forward.app.fill").font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.secondary).frame(width: 26, height: 24).contentShape(Rectangle()) }
                 .menuStyle(.button).buttonStyle(.plain).clickable().menuIndicator(.hidden).fixedSize().help("Send files or copied text to the phone").accessibilityLabel("Send to phone")
             }
             if page == .list, !link.notes.isEmpty { PillButton(title: "Clear all") { link.dismissAll() }.help("Clears them on the phone too") }
-            if page != .list { PillButton(title: page == .write ? "Cancel" : "Done") { page = .list } }
+            PillButton(title: page == .list ? "Apps" : page == .write ? "Cancel" : "Done", symbol: page == .list ? "slider.horizontal.3" : nil) { page = page == .list ? .apps : .list }
             Menu {
-                Button("Choose which apps pop up…") { page = .apps }
-                Divider()
                 Toggle("Alert me in the notch", isOn: Binding(get: { link.alertsOn }, set: { link.alertsOn = $0 }))
                 Toggle("Show message text in alerts", isOn: Binding(get: { link.showText }, set: { link.showText = $0 }))
                 Menu("Pause alerts") {
