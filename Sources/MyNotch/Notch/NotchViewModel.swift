@@ -48,6 +48,7 @@ final class NotchViewModel {
     @ObservationIgnored weak var mouse: MouseMonitor?
     @ObservationIgnored private var openedByDrag = false
     @ObservationIgnored private var dragStartedInside = false
+    @ObservationIgnored private var pointerInside = false
 
     private var settings: AppSettings { .shared }
 
@@ -154,6 +155,10 @@ final class NotchViewModel {
         switch kind {
         case .moved:
             updateHover(inClosed: inClosed, inOpen: inOpen)
+            // After AppKit has had its say about this move.
+            if inOpen { DispatchQueue.main.async { [weak self] in if self?.isOpen == true { Pointer.moved(in: self?.panel) } } }
+            else if pointerInside { Pointer.left() }
+            pointerInside = inOpen
         case .dragged:
             if isDragging && !dragStartedInside {
                 if !fileDragging && (isOpen || dragCaptureRect.contains(p)) { fileDragging = true }
@@ -298,6 +303,7 @@ final class NotchViewModel {
         cancelClose()
         guard isOpen else { return }
         let wasKey = panel?.isKeyWindow ?? false
+        if pointerInside { pointerInside = false; Pointer.left() }
         holdOpen = false
         pinned = false
         if PreviewCenter.shared.active { PreviewCenter.shared.close() }

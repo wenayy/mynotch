@@ -50,6 +50,7 @@ final class NotchManager {
     init() { NotchManager.shared = self }
 
     func start() {
+        Pointer.allow()
         rebuild()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             self?.rebuild()

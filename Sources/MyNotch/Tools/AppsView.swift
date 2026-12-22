@@ -48,7 +48,7 @@ struct AppsView: View {
                                 .foregroundStyle(lowerTab == key ? .white : Theme.tertiary)
                                 .padding(.horizontal, 7).padding(.vertical, 2)
                                 .background(Capsule().fill(lowerTab == key ? Color.white.opacity(0.12) : .clear))
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(.tap)
                     }
                     Spacer()
                     if lowerTab == "menubar", MenuBarExtras.trusted {
@@ -271,7 +271,7 @@ private struct AddPinButton: View {
             .frame(width: 66, height: 66)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.tap)
         .onHover { hover = $0 }
     }
 

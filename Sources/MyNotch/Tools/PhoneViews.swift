@@ -68,7 +68,7 @@ struct CallControls: View {
                         Image(systemName: "message.fill").font(.system(size: 10.5, weight: .bold)).foregroundStyle(.white)
                             .frame(width: CallRow.button, height: CallRow.button).background(Circle().fill(Color.white.opacity(0.18))).contentShape(Circle())
                     }
-                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Decline with a text").accessibilityLabel("Decline with a text")
+                    .menuStyle(.button).buttonStyle(.plain).clickable().menuIndicator(.hidden).fixedSize().help("Decline with a text").accessibilityLabel("Decline with a text")
                 }
                 circle("phone.down.fill", .callRed, call.state == .active ? "Hang up" : "Decline") { link.declineOrHangUp() }
                 if call.state == .ringing { circle("phone.fill", .callGreen, "Answer") { link.answer() } }
@@ -82,7 +82,7 @@ struct CallControls: View {
                 .frame(width: CallRow.button, height: CallRow.button)
                 .background(Circle().fill(color)).contentShape(Circle())
         }
-        .buttonStyle(.plain).help(label).accessibilityLabel(label)
+        .buttonStyle(.tap).help(label).accessibilityLabel(label)
     }
 }
 
@@ -140,7 +140,7 @@ struct PhoneView: View {
                     HStack(spacing: 5) { Image(systemName: "arrow.up").font(.system(size: 10, weight: .bold)); Text("Send").font(.system(size: 11, weight: .semibold)) }
                         .padding(.horizontal, 10).padding(.vertical, 5).background(Capsule().fill(Color.white.opacity(0.09))).contentShape(Capsule())
                 }
-                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Send files or copied text to the phone").accessibilityLabel("Send to phone")
+                .menuStyle(.button).buttonStyle(.plain).clickable().menuIndicator(.hidden).fixedSize().help("Send files or copied text to the phone").accessibilityLabel("Send to phone")
             }
             if page == .list, !link.notes.isEmpty { PillButton(title: "Clear all") { link.dismissAll() }.help("Clears them on the phone too") }
             if page != .list { PillButton(title: page == .write ? "Cancel" : "Done") { page = .list } }
@@ -159,7 +159,7 @@ struct PhoneView: View {
                 Button("Show pairing code") { page = .pair }
                 Button("Forget this phone…") { page = .forget }
             } label: { Image(systemName: "ellipsis").font(.system(size: 12, weight: .bold)).frame(width: 26, height: 24).contentShape(Rectangle()) }
-            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().help("Phone options").accessibilityLabel("Phone options")
+            .menuStyle(.button).buttonStyle(.plain).clickable().menuIndicator(.hidden).fixedSize().help("Phone options").accessibilityLabel("Phone options")
         }
         .frame(height: 26)
     }
@@ -255,7 +255,7 @@ private struct NoteRow: View {
         switch link.replies[note.id] {
         case .sending: Text("Sending…").foregroundStyle(Theme.secondary)
         case .sent: Text("Sent").foregroundStyle(Color.callGreen)
-        case .failed(let t): Button("Not sent, try again") { text = t; start() }.buttonStyle(.plain).foregroundStyle(Color.callRed)
+        case .failed(let t): Button("Not sent, try again") { text = t; start() }.buttonStyle(.tap).foregroundStyle(Color.callRed)
         case nil: Text(Fmt.ago(note.time)).foregroundStyle(Theme.tertiary)
         }
     }
@@ -269,7 +269,7 @@ private struct NoteRow: View {
                 }
                 rulePicker
             } label: { Image(systemName: "ellipsis").font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.secondary).frame(width: 26, height: 24).contentShape(Rectangle()) }
-            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().accessibilityLabel("More")
+            .menuStyle(.button).buttonStyle(.plain).clickable().menuIndicator(.hidden).fixedSize().accessibilityLabel("More")
             IconButton(symbol: "xmark", size: 11, help: "Dismiss here and on the phone") { link.dismiss(note) }
         }
     }
@@ -371,7 +371,7 @@ private struct TextComposer: View {
                             HStack(spacing: 5) { Text(c.name).font(.system(size: 12, weight: .semibold)); Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.secondary) }
                                 .padding(.horizontal, 9).padding(.vertical, 4).background(Capsule().fill(Color.white.opacity(0.12)))
                         }
-                        .buttonStyle(.plain).accessibilityLabel("\(c.name), change")
+                        .buttonStyle(.tap).accessibilityLabel("\(c.name), change")
                         Text(c.name == c.number ? "" : c.number).font(.system(size: 11)).foregroundStyle(Theme.tertiary)
                     } else {
                         TextField(link.canSearch ? "Name or number" : "Phone number", text: $query).textFieldStyle(.plain).font(.system(size: 13)).focused($field, equals: .to)
@@ -411,7 +411,7 @@ private struct TextComposer: View {
                         }
                         .padding(.horizontal, 12).frame(height: 28).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.tap)
                 }
             }
         }
@@ -462,12 +462,12 @@ private struct PhonePairing: View {
                 row("Android", "Calls, messages, files and text in the MyNotch app. All of it encrypted.")
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     row("iPhone", drop.browser ? "Files and text in the browser, without encryption." : "Files and text in the browser. Off, because browsers can't encrypt it.")
-                    if !drop.browser { Button("Turn on") { drop.allowBrowser(true) }.buttonStyle(.plain).font(.system(size: 11.5, weight: .semibold)).fixedSize() }
+                    if !drop.browser { Button("Turn on") { drop.allowBrowser(true) }.buttonStyle(.tap).font(.system(size: 11.5, weight: .semibold)).fixedSize() }
                 }
                 if !drop.outbox.isEmpty {
                     HStack(spacing: 8) {
                         Text("\(drop.outbox.count) waiting for your phone").font(.system(size: 11, weight: .semibold))
-                        Button("Clear") { drop.clearOutbox() }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Theme.secondary)
+                        Button("Clear") { drop.clearOutbox() }.buttonStyle(.tap).font(.system(size: 11)).foregroundStyle(Theme.secondary)
                     }
                 }
                 if let e = drop.error { Text(e).font(.system(size: 11)).foregroundStyle(Color.callRed) }

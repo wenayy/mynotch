@@ -469,7 +469,7 @@ private struct NoteRow: View {
             Spacer(minLength: 0)
             if hover {
                 Button(action: onDelete) { Image(systemName: "trash").font(.system(size: 9.5)).foregroundStyle(Theme.secondary) }
-                    .buttonStyle(.plain).help("Delete")
+                    .buttonStyle(.tap).help("Delete")
             }
         }
         .padding(.horizontal, 8).padding(.vertical, 5)

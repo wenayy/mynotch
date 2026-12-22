@@ -284,6 +284,10 @@ private struct LiveSettings: View {
                 Toggle("Show a banner when the song changes", isOn: $s.peekSongChanges)
                 Toggle("One player at a time (starting one pauses the others)", isOn: $s.exclusivePlayback)
             }
+            Section("Lyrics") {
+                Toggle("Show lyrics in the Now Playing tab", isOn: $s.showLyrics)
+                Text("While that tab is open, the song's name, artist and length go to lrclib.net, a free lyrics library. For web videos it asks you first.").font(.caption).foregroundStyle(.secondary)
+            }
             Section("Volume & brightness") {
                 Picker("Notch HUD", selection: $s.hudMode) { ForEach(HUDMode.allCases) { Text($0.title).tag($0) } }
                 if s.hudMode == .replace {

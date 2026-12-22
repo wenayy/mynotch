@@ -45,7 +45,7 @@ struct HomeView: View {
                             Button { NSWorkspace.shared.open(url) } label: {
                                 Image(systemName: "video.fill").font(.system(size: 9, weight: .bold)).foregroundStyle(.black)
                                     .frame(width: 20, height: 20).background(Circle().fill(Color.green))
-                            }.buttonStyle(.plain).help("Join")
+                            }.buttonStyle(.tap).help("Join")
                         }
                     }
                 } else if let pct = SystemStats.shared.batteryPercent {
@@ -181,6 +181,7 @@ struct Artwork: View {
             }
         }
         .onTapGesture { np.openPlayer() }
+        .clickable()
         .help("Open \(np.appName ?? "player")")
     }
 }
@@ -211,6 +212,7 @@ struct PressStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed ? 0.85 : 1)
             .opacity(configuration.isPressed ? 0.7 : 1)
             .animation(.spring(response: 0.25, dampingFraction: 0.6), value: configuration.isPressed)
+            .clickable()
     }
 }
 
@@ -218,6 +220,7 @@ struct ProgressLine: View {
     var compact = false
     private var np: NowPlayingService { .shared }
     @State private var dragging: Double?
+    @State private var hover = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.5)) { ctx in
@@ -229,9 +232,12 @@ struct ProgressLine: View {
                         Capsule().fill(Color.white.opacity(0.15))
                         Capsule().fill(np.artworkColor).frame(width: max(4, g.size.width * frac))
                     }
-                    .frame(height: dragging != nil ? 6 : 4)
+                    .frame(height: dragging != nil || hover ? 6 : 4)
+                    .animation(.easeOut(duration: 0.15), value: hover)
                     .frame(maxHeight: .infinity)
                     .contentShape(Rectangle())
+                    .onHover { hover = $0 && np.duration > 0 }
+                    .clickable()
                     .gesture(DragGesture(minimumDistance: 0)
                         .onChanged { v in
                             guard np.duration > 0 else { return }
@@ -260,19 +266,61 @@ struct MediaView: View {
     private var np: NowPlayingService { .shared }
     /// Other apps with a media session (the active one is shown big).
     private var others: [MediaPlayer] { np.players.filter { $0.id != np.bundleID } }
+    private var lyrics: LyricsService { .shared }
+    private var settings: AppSettings { .shared }
+    private var song: LyricsService.Song { .init(title: np.title, artist: np.artist, album: np.album, duration: np.duration.rounded()) }
+    private struct Look: Equatable { var song: LyricsService.Song, on: Bool }
+
+    /// Which app it comes from, and the lyrics switch.
+    private var source: some View {
+        HStack(spacing: 6) {
+            if let icon = np.appIcon { Image(nsImage: icon).resizable().frame(width: 14, height: 14) }
+            Text(np.appName ?? "Now Playing").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Theme.secondary).lineLimit(1)
+            Spacer()
+            if settings.showLyrics, lyrics.state == .ask {
+                PillButton(title: "Find lyrics", symbol: "quote.bubble") { Task { await lyrics.load(song, asked: true) } }.help("Looks this title up at lrclib.net")
+            } else if lyrics.state.found || !settings.showLyrics {
+                IconButton(symbol: settings.showLyrics ? "quote.bubble.fill" : "quote.bubble", size: 11, active: settings.showLyrics, help: settings.showLyrics ? "Hide lyrics" : "Show lyrics") {
+                    withAnimation(.easeInOut(duration: 0.25)) { settings.showLyrics.toggle() }
+                }
+            }
+            AudioBars(color: np.artworkColor, playing: np.isPlaying, bars: 5)
+        }
+    }
+
+    /// The player, making room for the words.
+    private var beside: some View {
+        VStack(alignment: .leading, spacing: others.isEmpty ? 4 : 1) {
+            source
+            Spacer(minLength: 0)
+            HStack(spacing: 12) {
+                Artwork(size: others.isEmpty ? 72 : 44)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(np.title).font(.system(size: 14, weight: .bold)).lineLimit(others.isEmpty ? 2 : 1)
+                    Text(np.artist).font(.system(size: 11.5)).foregroundStyle(Theme.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            Spacer(minLength: 0)
+            ProgressLine(compact: true)
+            Controls(size: others.isEmpty ? 18 : 14).frame(maxWidth: .infinity)
+        }
+    }
 
     var body: some View {
         if np.hasMedia {
             VStack(spacing: 10) {
+                if settings.showLyrics, lyrics.state.found {
+                    HStack(spacing: 24) {
+                        beside.frame(width: 262)
+                        LyricsPane(state: lyrics.state).id(np.title + np.artist)
+                    }
+                    .transition(.opacity)
+                } else {
                 HStack(spacing: 18) {
                     Artwork(size: others.isEmpty ? 150 : 108)
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            if let icon = np.appIcon { Image(nsImage: icon).resizable().frame(width: 14, height: 14) }
-                            Text(np.appName ?? "Now Playing").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Theme.secondary)
-                            Spacer()
-                            AudioBars(color: np.artworkColor, playing: np.isPlaying, bars: 5)
-                        }
+                        source
                         Spacer(minLength: 0)
                         Text(np.title).font(.system(size: others.isEmpty ? 19 : 16, weight: .bold)).lineLimit(others.isEmpty ? 2 : 1)
                         Text([np.artist, np.album].filter { !$0.isEmpty }.joined(separator: " — "))
@@ -286,6 +334,8 @@ struct MediaView: View {
                         }
                     }
                 }
+                .transition(.opacity)
+                }
                 if !others.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -298,6 +348,8 @@ struct MediaView: View {
             .background(
                 np.artworkColor.opacity(0.14).blur(radius: 50).offset(x: -150)
             )
+            .animation(.easeInOut(duration: 0.25), value: lyrics.state)
+            .task(id: Look(song: song, on: settings.showLyrics)) { if settings.showLyrics { await lyrics.load(song) } }
         } else {
             EmptyState(symbol: "music.note.list", title: "Nothing is playing",
                        subtitle: "Start music or a video in any app — Spotify, Apple Music, YouTube in your browser — and it shows up here.",
@@ -322,10 +374,11 @@ private struct OtherPlayerChip: View {
             ZStack(alignment: .bottomTrailing) {
                 Group {
                     if let art = player.artwork { Image(nsImage: art).resizable().aspectRatio(contentMode: .fill) }
+                    else if let icon = AppInfo.icon(forBundleID: player.id) { Image(nsImage: icon).resizable() }
                     else { Color.white.opacity(0.08) }
                 }
                 .frame(width: 32, height: 32).clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                if let icon = AppInfo.icon(forBundleID: player.id) {
+                if player.artwork != nil, let icon = AppInfo.icon(forBundleID: player.id) {
                     Image(nsImage: icon).resizable().frame(width: 14, height: 14).offset(x: 3, y: 3)
                 }
             }
@@ -336,7 +389,7 @@ private struct OtherPlayerChip: View {
                         Label("Enable control", systemImage: "exclamationmark.circle.fill")
                             .font(.system(size: 9.5, weight: .semibold)).foregroundStyle(.orange)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.tap)
                 } else {
                     Text(player.title == nil ? (player.playing ? "Playing" : "Paused") : "\(player.name) · \(player.playing ? "playing" : "paused")")
                         .font(.system(size: 9.5)).foregroundStyle(Theme.secondary).lineLimit(1)
